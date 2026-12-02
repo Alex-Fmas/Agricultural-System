@@ -76,6 +76,12 @@ curl -s http://localhost:8080/api/sensor/house/1     # 该棚 2 条
 curl -s http://localhost:8080/api/sensor/house/999   # HTTP 200 但 code=404「没有找到传感器数据」
 curl -s http://localhost:8080/api/sensor/house/0     # 400 houseId 必须为正整数
 curl -s http://localhost:8080/api/sensor/house/abc   # 400 参数类型错误：houseId
+
+curl -s http://localhost:8080/api/user/list              # 3 个演示账号，无 password 字段
+curl -s http://localhost:8080/api/user/1                 # 单个用户
+curl -s http://localhost:8080/api/user/999                # HTTP 200 但 code=404 用户不存在
+curl -s -X PUT -H "Content-Type: application/json" \
+  -d '{"nickname":"新昵称"}' http://localhost:8080/api/user/3/nickname
 ```
 
 > ⚠️ 路径**必须带 `/api`**。`/sensor/list` 是旧路径，现在会因为没有映射而落到兜底异常，返回 500「服务器内部错误」——看到这个先检查路径，别去查 SQL。
@@ -111,6 +117,7 @@ docker compose up -d          # 必须先起基础设施
 ./mvnw test                   # ConnectionTest(2) + SysUserServiceTest(9)
 ./mvnw test -Dtest=ConnectionTest#testMySQLConnection   # 单方法
 ./mvnw test -Dtest=SysUserServiceTest                   # 只跑用户服务
+./mvnw test -Dtest=SysUserControllerTest                # 只跑用户接口（MockMvc）
 ```
 
 - `ConnectionTest` 断言 `DATABASE()` 等于 `greenhouse`，换库/换内存数据库都要改断言。
@@ -194,6 +201,8 @@ docker run -d -p 8081:80 --add-host=host.docker.internal:host-gateway greenhouse
 | 前端 404，Network 里看请求打到 5173 的 `/api/...` | Vite 代理没生效 | 改完 `vite.config.ts` 要重启 dev server；确认 `server.proxy` 在 `defineConfig` 内 |
 | 该棚没数据，接口返回 `code=404`「没有找到传感器数据」 | 正常业务语义：按棚屋查为空即 404 业务码 | 想确认是真的没数据：`SELECT COUNT(*) FROM sensor WHERE house_id = ?` |
 | 页面报错但 curl 看 HTTP 是 200 | body 里 `code=404`，前端只判了 HTTP 状态 | 前端改成判 `code === 200`（这是本项目约定） |
+| 改密码返回 `code=400`「原密码不正确」，但 HTTP 是 200 | 业务失败按约定只改 body.code，不改编 HTTP 状态 | 用 `admin123`/`operator123`/`user123` 试；确认账号没被改过密码 |
+| 用户接口 400「新密码长度需为 6~32 个字符」 | 请求体字段约束（`@Size`）拦下的 | 新密码至少 6 位；这是 Controller 层校验，不是 DB 限制 |
 | 改了数据库，列表接口还是旧值 | 列表缓存没到期（TTL 60s） | `redis-cli DEL greenhouse:sensor:list` |
 | 改了数据库，按棚屋接口还是旧值 | 该棚缓存没到期（TTL **300s**） | `redis-cli DEL greenhouse:sensor:house:<id>` |
 | 按棚屋接口返回 400「houseId 必须为正整数」 | 传了 0 或负数，被 `@Positive` 拦下 | 传真实棚屋 ID（如 1、2） |
@@ -206,7 +215,8 @@ docker run -d -p 8081:80 --add-host=host.docker.internal:host-gateway greenhouse
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 500，日志 `Table 'greenhouse.sensor' doesn't exist` | 旧数据卷、初始化脚本未执行的残留环境；或手工删过表 | `docker compose down -v && docker compose up -d`；或按 STRUCTURE §4.2 手工导入 |
-| `Table 'greenhouse.sys_user' doesn't exist` / 用户测试报错 | 老数据卷里只有 sensor 表，`console_2.sql` 没执行过 | `docker exec -i agri-inventory-mysql mysql -uroot -p123456 greenhouse < sql/console_2.sql` |
+| `Table 'greenhouse.sys_user' doesn't exist` / 用户测试报错 | 老数据卷里只有 sensor 表，`console_2.sql` 没执行过 | `docker exec -i agri-inventory-mysql mysql --default-character-set=utf8mb4 -uroot -p123456 greenhouse < sql/console_2.sql` |
+| 中文昵称在接口里变成 `ç³»ç»Ÿ...` 乱码 | 手工导入 SQL 时没加 `--default-character-set=utf8mb4`，客户端按 latin1 解释了 UTF-8 字节，数据被双重编码 | 带 `--default-character-set=utf8mb4` 重导一次 `console_2.sql`（幂等，会覆盖昵称） |
 | 500，日志 `Communications link failure` | MySQL 未起 / 3306 被占 | `docker compose up -d`；`docker ps` |
 | 改了 `sql/*.sql` 没生效 | 脚本只在卷首次创建时执行 | `docker compose down -v && docker compose up -d` |
 | `./mvnw test` 上下文加载失败 | 没起 MySQL/Redis | 先 `docker compose up -d` |

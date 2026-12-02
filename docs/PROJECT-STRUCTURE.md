@@ -20,7 +20,7 @@
 | 后端 | Java 17 + Spring Boot 4.0.9 + MyBatis 4.0.1 + MySQL 8 + Redis 7，Maven 单模块 |
 | 前端 | ⚠️ **临时测试脚手架**（React 19 + Vite 8，单文件 `App.tsx`），已定稿删除重写，不作为正式构成 |
 | 已实现功能 | 查询 `sensor` 全量、按 `house_id` 查询，以 JSON 返回；临时页面可点「查询」展示全量 |
-| 接口数量 | 2 个业务接口：`GET /api/sensor/list`、`GET /api/sensor/house/{houseId}`（另有 1 个探活 `/api/hello/sayHello`） |
+| 接口数量 | 8 个：传感器 2 个（`/api/sensor/list`、`/api/sensor/house/{id}`）、用户 6 个（`/api/user/**`），另有探活 `/api/hello/sayHello` |
 | 页面数量 | 1 个临时页：`/`（Vite dev 5173），随旧前端一起废弃 |
 | 端口 | 3306 MySQL、6379 Redis、8080 后端、（临时）5173 前端 dev |
 | 缓存 | Redis 旁路缓存（Cache-Aside）：`greenhouse:sensor:list`（60s）、`greenhouse:sensor:house:<id>`（300s），规范见 §2.9 |
@@ -75,8 +75,14 @@ Agricultural-System/
     │   │   │       ├── ResultCode.java              # 业务码 + 提示语枚举
     │   │   │       └── RoleEnum.java                # 角色白名单 ADMIN / OPERATOR / USER
     │   │   ├── controller/
-    │   │   │   ├── SensorController.java            # 业务接口：/api/sensor/list、/api/sensor/house/{id}
+    │   │   │   ├── SensorController.java            # 传感器接口：/api/sensor/list、/api/sensor/house/{id}
+    │   │   │   ├── SysUserController.java           # 用户接口：/api/user/**（全部输入校验都在这一层）
     │   │   │   └── HelloController.java             # 探活接口：/api/hello/sayHello（返回纯字符串）
+    │   │   ├── dto/
+    │   │   │   ├── UpdateNicknameRequest.java       # record + @NotBlank/@Size
+    │   │   │   ├── ChangePasswordRequest.java       # record：旧密码 + 新密码（6~32 位）
+    │   │   │   ├── UpdateEnabledRequest.java        # record：Boolean enabled（@NotNull）
+    │   │   │   └── UpdateRoleRequest.java           # record：role（非空，白名单由 Controller 判）
     │   │   ├── service/
     │   │   │   ├── SensorService.java               # 接口：查询 + 清缓存
     │   │   │   ├── SysUserService.java              # 接口：用户查询 / 改昵称 / 改密码 / 启停 / 改角色
@@ -241,6 +247,23 @@ GET  http://localhost:8080/api/sensor/house/1
 1. **`@NotNull` 在这里没有意义**：路径段缺失时根本匹配不到路由。真正的输入保证是「非数字由类型转换拦 → 400」+「`@Positive` 拦 0/负数 → 400」，两者都由 `GlobalExceptionHandler` 转成统一信封。
 2. **查不到时返回业务 404，但 HTTP 仍是 200**：Controller 里 `sensors == null || sensors.isEmpty()` 就返回 `Result.error(ResultCode.SENSOR_NOT_FOUND)`，body 是 `{"code":404,"message":"没有找到传感器数据"}`。**看业务结果必须读 body 的 `code`，不能只看 HTTP 状态**——本项目只有抛异常时 HTTP 状态才与 code 对齐。
 
+**用户接口（`/api/user`，6 个）**
+
+| 方法 | 路径 | 请求体 | 成功 | 业务失败（HTTP 200 + code） | 校验失败（HTTP 400） |
+|---|---|---|---|---|---|
+| GET | `/api/user/list` | — | 用户列表，无 `password` 字段 | — | — |
+| GET | `/api/user/{id}` | — | 单个用户 | 404 `USER_NOT_FOUND` | `id<=0` → 400 |
+| PUT | `/api/user/{id}/nickname` | `{nickname}` | 「昵称已更新」 | 404 `USER_NOT_FOUND` | 空白 → 400「昵称不能为空」；>50 字 → 400 |
+| PUT | `/api/user/{id}/password` | `{oldPassword,newPassword}` | 「密码已修改」 | 404 / 400 `PASSWORD_ERROR` / 400「新密码不能与原密码相同」 | 新密码非 6~32 位 → 400 |
+| PUT | `/api/user/{id}/enabled` | `{enabled}` | 「账号已启用/已停用」 | 404 `USER_NOT_FOUND` | 缺字段 → 400「enabled 不能为空」 |
+| PUT | `/api/user/{id}/role` | `{role}` | 「角色已更新为 X」 | 404 / 400 `ROLE_INVALID` | 空白 → 400 |
+
+约定要点：
+
+- 密码走 **body**，不放 query，避免出现在访问日志/URL 历史里。
+- 旧密码比对、新旧密码是否相同、角色白名单、用户是否存在**全部在 `SysUserController` 判断**，Service 不重复校验（见 §2.10）。
+- 成功/失败都按 body 的 `code` 判断；只有参数/校验类异常才让 HTTP 状态变 400。
+
 **探活接口** `GET /api/hello/sayHello`（`HelloController`）：直接返回字符串 `[棚屋系统启动]`，**不走 `Result` 信封**。它是快速确认服务是否起来的临时端点，若将来要纳入正式接口，需改成 `Result.success("...")` 以保持契约一致。
 
 **响应信封** `common/Result<T>`（Lombok `@Data`，三字段 `code` / `message` / `data`）：
@@ -326,9 +349,11 @@ GET  http://localhost:8080/api/sensor/house/1
 | `MissingServletRequestParameterException` | 400 | `MISSING_PARAM` | 缺少必要参数 xxx（枚举 code + 拼参数名） |
 | `MethodArgumentTypeMismatchException` | 400 | `PARAM_TYPE_ERROR` | 参数类型错误：xxx |
 | `HandlerMethodValidationException` | 400 | `PARAM_ERROR` | 取第一条约束消息，如「houseId 必须为正整数」 |
+| `MethodArgumentNotValidException` | 400 | `PARAM_ERROR` | 取请求体首个字段错误，如「新密码长度需为 6~32 个字符」 |
 | `Exception`（兜底） | 500 | `SERVER_ERROR` | 服务器内部错误（不泄露堆栈） |
 
 - `HandlerMethodValidationException` 是 **Spring 6.1+ 内置方法校验**抛出的异常（`@PathVariable @Positive` 这类）。**不注册这个 handler，它会被兜底吞成 500**——这就是加参数校验时必须同时加 handler 的原因。
+- `MethodArgumentNotValidException` 管**请求体字段约束**（`@RequestBody @Valid` + record 上的 `@NotBlank/@Size/@NotNull`），与上一条是两条独立路径，两条都要注册，缺一个就会被兜底成 500。
 - 前两类与 `MISSING_PARAM` 主要给以后的 POST / 带查询参数接口准备；当前 `/house/{houseId}` 会用到 `PARAM_TYPE_ERROR` 与 `PARAM_ERROR`。
 - ⚠️ **已知副作用（实测确认）**：兜底 `Exception` 会把框架层的 `NoResourceFoundException`（未知路径）和 `HttpRequestMethodNotSupportedException`（如 `POST /api/sensor/list`）一起吞成 **500**，而语义上应分别是 404 / 405。修法很简单（补两个 `@ExceptionHandler` + 枚举加 `METHOD_NOT_ALLOWED(405)`），但按当前计划留到补齐接口时一起处理，详见 §4.3 ②。
 
@@ -370,14 +395,16 @@ CREATE TABLE `sensor` (
 
 ### 2.8 测试
 
-两个测试类，都是 `@SpringBootTest`，**真实集成检查，不是 mock**。
+三个测试类，都是 `@SpringBootTest`，**真实集成检查，不是 mock**。
 
 **`ConnectionTest`**（2 个用例）：
 
 - `testMySQLConnection`：`SELECT DATABASE()` 断言等于 `"greenhouse"`。
 - `testRedisConnection`：写入 `greenhouse:test:<uuid>`、读回校验、`finally` 中删除。
 
-**`SysUserServiceTest`**（9 个用例）：覆盖查询命中/未命中、列表含三个角色且按 id 升序、改昵称、改密码（断言落库是 `$2` 前缀哈希、`matches` 通过、旧密码失效）、启停、改角色、id 不存在时四个写方法都返回 0、JSON 不含 `password`、`RoleEnum` 白名单。类上标了 `@Transactional`，**每个用例执行完自动回滚**，不会污染 `sql/console_2.sql` 的演示账号；`@BeforeEach` 用 `JdbcTemplate` 插入专用账号 `svc_test_user`。
+**`SysUserServiceTest`**（9 个用例）：覆盖查询命中/未命中、列表含三个角色且按 id 升序、改昵称、改密码（断言落库是 `$2` 前缀哈希、`matches` 通过、旧密码失效）、启停、改角色、id 不存在时四个写方法都返回 0、JSON 不含 `password`、`RoleEnum` 白名单。
+
+**`SysUserControllerTest`**（10 个用例）：`@AutoConfigureMockMvc`，断言 HTTP 层行为——列表不含 `password`、查不到返回 `code=404` 但 HTTP 200、`id=0` 返回 400、昵称空白 400、旧密码错 / 新旧相同 / 新密码过短、改密成功后 `matches` 生效且旧密码失效、启停、非法角色不落库。同样 `@Transactional` 回滚。类上标了 `@Transactional`，**每个用例执行完自动回滚**，不会污染 `sql/console_2.sql` 的演示账号；`@BeforeEach` 用 `JdbcTemplate` 插入专用账号 `svc_test_user`。
 
 含义：**跑 `./mvnw test` 之前必须先起 compose**，否则上下文加载失败。原 `AgriculturalSystemApplicationTests`（`contextLoads`）已被删除。
 
@@ -473,7 +500,7 @@ docker exec -i agri-inventory-redis redis-cli --scan --pattern 'greenhouse:senso
 
 ---
 
-### 2.10 用户模块（entity / mapper / service 已就绪，Controller 未做）
+### 2.10 用户模块（entity / mapper / service / controller 已完成）
 
 表 `sys_user`（脚本 `sql/console_2.sql`）：
 
@@ -519,7 +546,11 @@ create_time DATETIME DEFAULT CURRENT_TIMESTAMP
 
 **角色白名单** `common/enums/RoleEnum`：`ADMIN` / `OPERATOR` / `USER`，`isValid(String)` 供 Controller 用（区分大小写）。`role` 列存的是枚举 `name()`。
 
-**测试**：`SysUserServiceTest`（9 个用例，`@Transactional` 自动回滚，不污染演示数据），覆盖查询命中/未命中、列表与角色、四个写方法、`id` 不存在返回 0、JSON 不含 password、`RoleEnum` 白名单。
+**Controller** `SysUserController`（`/api/user`）：6 个路由见 §2.4。这一层承担全部校验——`@PathVariable @Positive`、`@Valid` + 4 个 record 请求体（`dto/` 包）、旧密码 `matches`、`RoleEnum.isValid`、以及用「影响行数为 0」反推用户不存在。
+
+**测试**：
+- `SysUserServiceTest`（9 个用例）——持久层语义：查询命中/未命中、列表与角色、四个写方法、`id` 不存在返回 0、JSON 不含 password、`RoleEnum` 白名单。
+- `SysUserControllerTest`（10 个用例，`@SpringBootTest` + `@AutoConfigureMockMvc`）——HTTP 层语义：列表不含 password、404 业务码、`id<=0` 400、昵称空白 400、旧密码错 / 新旧相同 / 新密码过短、改密成功、启停、非法角色不落库。
 
 ## 3. 前端结构与实现细节（⚠️ 临时测试件，已决定删除重写）
 
@@ -605,6 +636,7 @@ function App() {
 | 前端 dev 端口 | 5173（Vite 默认） | 临时前端 `vite.config.ts`（仅开发期，生产由 Nginx 托管） |
 | 接口路径 | `/api/sensor/list`、`/api/sensor/house/{houseId}`（类级 `@RequestMapping("/api/sensor")`） | `SensorController`；临时前端用相对路径 + Vite 代理 |
 | 探活路径 | `/api/hello/sayHello` | `HelloController`（返回纯字符串，不走 Result 信封） |
+| 用户接口路径 | `/api/user/list`、`/api/user/{id}`、`/api/user/{id}/nickname|password|enabled|role` | `SysUserController` |
 | 初始化脚本 | `sql/console_1.sql`（sensor）、`sql/console_2.sql`（sys_user） | 挂载为 `/docker-entrypoint-initdb.d`，按文件名字典序执行 |
 | 演示账号 | `admin/admin123`（ADMIN）、`operator/operator123`（OPERATOR）、`user/user123`（USER） | `sql/console_2.sql`，仅本地开发 |
 | 密码编码 | BCrypt，强度 10（哈希前缀 `$2a$10$`） | `common/config/PasswordEncoderConfig` |
@@ -660,10 +692,12 @@ docker exec -i agri-inventory-mysql mysql -uroot -p123456 greenhouse \
 **用户表脚本 `sql/console_2.sql`**（已按「可重复执行」写好，可作为改造 console_1 的参考）：`CREATE TABLE IF NOT EXISTS sys_user` + `INSERT ... ON DUPLICATE KEY UPDATE`，重复执行只会把演示账号重置回初始状态。密码列存的是 BCrypt 哈希，明文见 §2.10 的演示账号表。在已有数据卷上手工执行：
 
 ```bash
-docker exec -i agri-inventory-mysql mysql -uroot -p123456 greenhouse < sql/console_2.sql
-docker exec -i agri-inventory-mysql mysql -uroot -p123456 greenhouse \
-  -e "SELECT id, username, role, enabled FROM sys_user"
+docker exec -i agri-inventory-mysql mysql --default-character-set=utf8mb4 -uroot -p123456 greenhouse < sql/console_2.sql
+docker exec -i agri-inventory-mysql mysql --default-character-set=utf8mb4 -uroot -p123456 greenhouse \
+  -e "SELECT id, username, nickname, role, enabled FROM sys_user"
 ```
+
+> ⚠️ **字符集坑（实测踩过）**：用 `docker exec ... mysql < 脚本` 手工导入中文数据时，**必须加 `--default-character-set=utf8mb4`**。不加的话客户端按 latin1 解释文件里的 UTF-8 字节，中文会被双重编码存成 `ç³»ç»Ÿç®¡ç†å‘˜` 这种乱码——而且不会报错，只有接口返回时才看得见。容器首次启动由 entrypoint 执行时不受影响。
 
 ### 4.3 已知问题与优化建议（2026-11-25 复核）
 
@@ -678,6 +712,8 @@ docker exec -i agri-inventory-mysql mysql -uroot -p123456 greenhouse \
 4. **遗留库 `greenhouse_db`**（见 §2.7 末段）—— 不影响运行，但会让 `SHOW DATABASES` 产生歧义；确认无用后手工 `DROP DATABASE greenhouse_db` 即可，属环境清理，非代码问题。
 5. **`Result` 无枚举、命名 `ok`/`fail`** —— 已改造：新建 `common/enums/ResultCode`，工厂统一为 `success` / `error`，支持枚举 + 自定义文案重载；`SensorController`、`GlobalExceptionHandler` 的调用已全部切换，类注释也按实际行为重写。写法见 §2.4。
 6. **按棚屋查询无参数校验、无缓存** —— 已补：`spring-boot-starter-validation` + `@PathVariable @Positive` + `HandlerMethodValidationException` → 400；Service 增加 `greenhouse:sensor:house:<id>` 旁路缓存（300s），缓存读写抽成 `getCache` / `putCache` 供两个接口复用；`houseId` 全链路改为 `Long`；查不到时返回 `SENSOR_NOT_FOUND`（code 404 +「没有找到传感器数据」，HTTP 仍 200）。实测见 §2.9.4。
+
+7. **用户模块缺 Controller** —— 已补 `SysUserController`（6 个路由）+ `dto/` 下 4 个 record 请求体；校验全部落在 Controller（`@Positive`、`@Valid`、`passwordEncoder.matches`、`RoleEnum.isValid`）；新增 `MethodArgumentNotValidException` → 400 以覆盖请求体字段校验。测试见 §2.8。
 
 #### ① `/api` 前缀 + 代理规则（已定方案，待新前端落实）
 

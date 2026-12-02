@@ -6,7 +6,7 @@ This file provides guidance to CodeBuddy Code when working with code in this rep
 
 设施棚室监测系统（greenhouse monitoring）的后端工程：Spring Boot 4 + MyBatis + MySQL，**已打通「查库 → 出 JSON」的最小闭环**，当前有 2 个业务接口：`GET /api/sensor/list`（全量）与 `GET /api/sensor/house/{houseId}`（按棚屋），另有探活接口 `GET /api/hello/sayHello`。
 
-用户模块（表 `sys_user`）已完成 entity / mapper / service 三层与测试，**controller 尚未编写**。
+用户模块（表 `sys_user`）已完成 entity / mapper / service / controller 四层与测试，共 6 个接口。
 
 - 形态：前后端分离，两个独立 git 仓库。前端在 `/Users/fmas/project/project_TypeScript/greenhouse-frontend`，**不在本仓库内**且是**一次性验证用的临时脚手架，已决定整体删除重写** —— 不要为它加功能、修样式或做部署优化。本仓库已不托管任何页面（`static/`、`templates/` 均为空目录）。
 - 命名不一致是历史遗留：Maven artifact 与容器名用 `Agricultural-System` / `agri-inventory-*`，但数据库名、账号、测试断言统一用 `greenhouse`。
@@ -74,7 +74,8 @@ com.ssm.agriculturalsystem
 ├── common/          Result、GlobalExceptionHandler（@RestControllerAdvice 兜底）
 │   ├── config/      PasswordEncoderConfig（BCrypt Bean）
 │   └── enums/       ResultCode（业务码）、RoleEnum（ADMIN/OPERATOR/USER 白名单）
-├── controller/      SensorController、HelloController（暂无 SysUserController）
+├── controller/      SensorController、SysUserController、HelloController
+├── dto/             4 个 record 请求体（改昵称/改密码/启停/改角色），@Valid 校验
 ├── service/         SensorService / SysUserService → impl/ 两个实现
 ├── mapper/          SensorMapper、SysUserMapper（都标了 @Mapper）
 └── entity/          Sensor、SysUser（Lombok @Data）
@@ -88,6 +89,8 @@ com.ssm.agriculturalsystem
 - **Redis 是缓存，不是数据源**：`SensorServiceImpl` 两个读方法都走 Cache-Aside，共用私有 `getCache(key, typeRef)` / `putCache(key, value, ttl)`。key 与 TTL：`greenhouse:sensor:list`（60s）、`greenhouse:sensor:house:<houseId>`（300s，配置 `app.cache.sensor-house-ttl-seconds`）。缓存读写异常只 `log.warn` 并降级查库，**绝不允许把异常抛给调用方**。规范完整版见 `docs/PROJECT-STRUCTURE.md` §2.9，改缓存前必读，关键几条：key 用 `greenhouse:<模块>:<业务>[:<标识>]`、值存 JSON 必须带 TTL、空列表也要缓存、缓存代码只放 Service 层。
 - **写操作必须清缓存**：将来加「上报/修改/删除」接口，事务提交后调用 `evictListCache()` **和** `evictHouseCache(houseId)`，否则脏数据最长存活一个 TTL。删缓存即可，不要「更新缓存」。
 - **参数校验用注解，别手写 if**：`spring-boot-starter-validation` 已引入，路径/查询参数直接标 `@PathVariable @Positive`、`@RequestParam @NotNull`；违规抛 `HandlerMethodValidationException`，已被 `GlobalExceptionHandler` 转成 400。新增约束不用再动 handler，但**移除那个 handler 会让校验失败变 500**。
+- **两条校验异常路径都要有 handler**：路径/查询参数违规抛 `HandlerMethodValidationException`，请求体字段违规抛 `MethodArgumentNotValidException`，两者都已转 400；删掉任何一个，对应场景会变成 500。
+- **用户接口的校验全在 Controller**：旧密码 `passwordEncoder.matches`、新旧是否相同、`RoleEnum.isValid`、用影响行数反推用户不存在；`dto/` 里的 record 只声明形状约束（`@NotBlank/@Size/@NotNull`）。
 - **校验职责在 Controller，不在 Service（项目贯穿原则）**：判空、长度、角色白名单、旧密码比对、用户是否存在，全部由 Controller 在调用前完成；Service 只按参数执行，用**影响行数**（1 成功 / 0 id 不存在）表达结果，不写 `if (x == null) throw`。`SysUserService` 是范例。
 - **密码只走 BCrypt，且永不序列化**：`SysUser.password` 标了 `@JsonIgnore`，响应里不会有该字段；编码在 `SysUserServiceImpl.changePassword` 内完成（入参是明文），校验用 `passwordEncoder.matches(明文, 哈希)`，**不能字符串比较**（同一明文每次 encode 结果不同）。用户数据**不缓存**。
 - **`Result` 泛型不能省**：控制器方法写 `Result<List<Sensor>>`，不要裸 `Result`（unchecked 警告 + 契约丢失）。
@@ -107,6 +110,12 @@ com.ssm.agriculturalsystem
 |---|---|---|---|
 | GET | `/api/sensor/list` | — | 返回 `sensor` 全表；成功 `code=200`，`message="操作成功"` |
 | GET | `/api/sensor/house/{houseId}` | `houseId` 正整数（`Long`） | 返回该棚屋数据；**无数据时 HTTP 200 但 `code=404` +「没有找到传感器数据」**；非数字 400「参数类型错误」、`<=0` 400「houseId 必须为正整数」 |
+| GET | `/api/user/list` | — | 用户列表，**无 password 字段**（`@JsonIgnore`） |
+| GET | `/api/user/{id}` | `id` 正整数 | 单个用户；不存在 → `code=404` `USER_NOT_FOUND` |
+| PUT | `/api/user/{id}/nickname` | `{nickname}` | 改昵称；空白/超 50 字 → 400 |
+| PUT | `/api/user/{id}/password` | `{oldPassword,newPassword}` | 旧密码错 → `code=400` `PASSWORD_ERROR`；新旧相同 → 400；新密码需 6~32 位 |
+| PUT | `/api/user/{id}/enabled` | `{enabled}` | 停用/启用；缺字段 → 400 |
+| PUT | `/api/user/{id}/role` | `{role}` | 角色需为 `RoleEnum` 白名单，否则 `code=400` `ROLE_INVALID` |
 
 - **`code` 是业务码写在 body 里，正常路径 HTTP 状态恒为 200**；只有异常路径由 `GlobalExceptionHandler` 用 `ResponseEntity` 让 HTTP 状态码与 `code` 对齐（400 参数类 / 500 兜底）。
 - 该接口的 `data` **可能来自 60 秒缓存**（`/house/{id}` 是 300 秒）：直接改库后立刻请求可能仍返回旧值，属正常，不是 SQL 问题。
@@ -156,9 +165,11 @@ docker exec -i agri-inventory-mysql mysql -uroot -p123456 greenhouse < sql/conso
 
 ## 测试
 
-两个测试类，都是 `@SpringBootTest`（不是 mock），跑之前必须先 `docker compose up -d`：
+三个测试类，都是 `@SpringBootTest`（不是 mock），共 21 个用例，跑之前必须先 `docker compose up -d`：
 
 **`SysUserServiceTest`**（9 个用例）：类上标 `@Transactional`，每个用例结束自动回滚，不会污染 `sql/console_2.sql` 的演示账号。`@BeforeEach` 用 `JdbcTemplate` 插入一个专用账号 `svc_test_user`。覆盖：查询命中/未命中、列表含三个角色、改昵称、改密码（断言落库是 `$2` 前缀哈希且 `matches` 通过）、启停、改角色、id 不存在四个写方法都返回 0、JSON 不含 `password`、`RoleEnum` 白名单。
+
+**`SysUserControllerTest`**（10 个用例，`@AutoConfigureMockMvc`）：HTTP 层断言——列表无 password、查不到 `code=404` 但 HTTP 200、`id=0` 400、昵称空白 400、旧密码错/新旧相同/新密码过短、改密成功、启停、非法角色不落库。
 
 **`ConnectionTest`**，真实连接检查：
 

@@ -9,6 +9,9 @@
 -- ============================================================
 use greenhouse;
 
+-- 防止客户端字符集不是 utf8mb4（如 docker exec 默认 latin1）时中文被双重编码成乱码
+SET NAMES utf8mb4;
+
 CREATE TABLE IF NOT EXISTS sys_user (
     id          BIGINT PRIMARY KEY AUTO_INCREMENT,
     username    VARCHAR(50)  NOT NULL UNIQUE,

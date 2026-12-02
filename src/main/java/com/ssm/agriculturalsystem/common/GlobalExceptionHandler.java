@@ -5,6 +5,8 @@ import org.springframework.context.MessageSourceResolvable;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.validation.FieldError;
+import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -58,6 +60,21 @@ public class GlobalExceptionHandler {
                 .filter(Objects::nonNull)
                 .findFirst()
                 .orElse(ResultCode.PARAM_ERROR.getMessage());
+        return ResponseEntity.badRequest().body(Result.error(ResultCode.PARAM_ERROR, message));
+    }
+
+    /**
+     * 请求体字段校验失败（{@code @RequestBody @Valid}，如 {@code @NotBlank} / {@code @Size}）。
+     *
+     * <p>与上面的 {@link HandlerMethodValidationException} 是两条路径：前者管路径/查询参数，
+     * 这里管 JSON body 的字段约束。同样必须显式处理，否则会被兜底吞成 500。</p>
+     */
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<Result<Void>> handleBodyValidation(MethodArgumentNotValidException ex) {
+        FieldError fieldError = ex.getBindingResult().getFieldError();
+        String message = (fieldError == null || fieldError.getDefaultMessage() == null)
+                ? ResultCode.PARAM_ERROR.getMessage()
+                : fieldError.getDefaultMessage();
         return ResponseEntity.badRequest().body(Result.error(ResultCode.PARAM_ERROR, message));
     }
 
