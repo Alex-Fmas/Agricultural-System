@@ -3,15 +3,137 @@
         "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.ssm.agriculturalsystem.mapper.SensorMapper">
 
+    <sql id="Base_Column_List">
+        id, house_id, temperature, humidity, `time`
+    </sql>
+
+    <!-- record 类型没有无参构造，必须用 constructor 显式映射（参数顺序与 record 定义一致） -->
+    <resultMap id="CurvePointMap" type="com.ssm.agriculturalsystem.dto.CurvePoint">
+        <constructor>
+            <arg column="bucket" javaType="java.lang.String"/>
+            <arg column="sample_count" javaType="java.lang.Long"/>
+            <arg column="avg_temperature" javaType="java.math.BigDecimal"/>
+            <arg column="max_temperature" javaType="java.math.BigDecimal"/>
+            <arg column="min_temperature" javaType="java.math.BigDecimal"/>
+            <arg column="avg_humidity" javaType="java.math.BigDecimal"/>
+            <arg column="max_humidity" javaType="java.math.BigDecimal"/>
+            <arg column="min_humidity" javaType="java.math.BigDecimal"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="SensorExtremesMap" type="com.ssm.agriculturalsystem.dto.SensorExtremes">
+        <constructor>
+            <arg column="max_temperature" javaType="java.math.BigDecimal"/>
+            <arg column="min_temperature" javaType="java.math.BigDecimal"/>
+            <arg column="max_humidity" javaType="java.math.BigDecimal"/>
+            <arg column="min_humidity" javaType="java.math.BigDecimal"/>
+        </constructor>
+    </resultMap>
+
+    <!-- ==================== 查询 ==================== -->
+
     <select id="listSensor" resultType="com.ssm.agriculturalsystem.entity.Sensor">
-        SELECT id, house_id, temperature, humidity, `time`
+        SELECT <include refid="Base_Column_List"/>
         FROM sensor
     </select>
 
     <select id="selectByHouseId" resultType="com.ssm.agriculturalsystem.entity.Sensor">
-        SELECT id, house_id, temperature, humidity, `time`
+        SELECT <include refid="Base_Column_List"/>
         FROM sensor
         WHERE house_id = #{houseId}
     </select>
+
+    <select id="selectById" resultType="com.ssm.agriculturalsystem.entity.Sensor">
+        SELECT <include refid="Base_Column_List"/>
+        FROM sensor
+        WHERE id = #{id}
+    </select>
+
+    <select id="pageByHouseAndRange" resultType="com.ssm.agriculturalsystem.entity.Sensor">
+        SELECT <include refid="Base_Column_List"/>
+        FROM sensor
+        WHERE house_id = #{houseId}
+          AND `time` &gt;= #{from}
+          AND `time` &lt; #{to}
+        ORDER BY `time` ASC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="countByHouseAndRange" resultType="long">
+        SELECT COUNT(*)
+        FROM sensor
+        WHERE house_id = #{houseId}
+          AND `time` &gt;= #{from}
+          AND `time` &lt; #{to}
+    </select>
+
+    <select id="latestByHouse" resultType="com.ssm.agriculturalsystem.entity.Sensor">
+        SELECT <include refid="Base_Column_List"/>
+        FROM sensor
+        WHERE house_id = #{houseId}
+        ORDER BY `time` DESC
+        LIMIT 1
+    </select>
+
+    <select id="curve" resultMap="CurvePointMap">
+        SELECT DATE_FORMAT(`time`, #{pattern})       AS bucket,
+               COUNT(*)                              AS sample_count,
+               ROUND(AVG(temperature), 2)            AS avg_temperature,
+               MAX(temperature)                      AS max_temperature,
+               MIN(temperature)                      AS min_temperature,
+               ROUND(AVG(humidity), 2)               AS avg_humidity,
+               MAX(humidity)                         AS max_humidity,
+               MIN(humidity)                         AS min_humidity
+        FROM sensor
+        WHERE house_id = #{houseId}
+          AND `time` &gt;= #{from}
+          AND `time` &lt; #{to}
+        GROUP BY bucket
+        ORDER BY bucket ASC
+    </select>
+
+    <select id="extremes" resultMap="SensorExtremesMap">
+        SELECT MAX(temperature) AS max_temperature,
+               MIN(temperature) AS min_temperature,
+               MAX(humidity)    AS max_humidity,
+               MIN(humidity)    AS min_humidity
+        FROM sensor
+        WHERE house_id = #{houseId}
+          AND `time` &gt;= #{from}
+          AND `time` &lt; #{to}
+    </select>
+
+    <!-- ==================== 写入 ==================== -->
+
+    <!--
+      幂等上报：唯一键 (house_id, time) 冲突时覆盖温湿度。
+      id = LAST_INSERT_ID(id) 的作用是让「更新分支」也能把已存在行的 id 通过 LAST_INSERT_ID() 拿回来。
+    -->
+    <insert id="upsert" parameterType="com.ssm.agriculturalsystem.entity.Sensor">
+        INSERT INTO sensor (house_id, temperature, humidity, `time`)
+        VALUES (#{houseId}, #{temperature}, #{humidity}, #{time})
+        ON DUPLICATE KEY UPDATE
+            id          = LAST_INSERT_ID(id),
+            temperature = VALUES(temperature),
+            humidity    = VALUES(humidity)
+        <selectKey keyProperty="id" order="AFTER" resultType="java.lang.Long">
+            SELECT LAST_INSERT_ID()
+        </selectKey>
+    </insert>
+
+    <insert id="batchUpsert">
+        INSERT INTO sensor (house_id, temperature, humidity, `time`)
+        VALUES
+        <foreach collection="list" item="it" separator=",">
+            (#{it.houseId}, #{it.temperature}, #{it.humidity}, #{it.time})
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+            temperature = VALUES(temperature),
+            humidity    = VALUES(humidity)
+    </insert>
+
+    <delete id="deleteById">
+        DELETE FROM sensor WHERE id = #{id}
+    </delete>
 
 </mapper>

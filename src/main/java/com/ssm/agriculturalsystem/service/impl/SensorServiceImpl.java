@@ -2,6 +2,10 @@ package com.ssm.agriculturalsystem.service.impl;
 
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
+import com.ssm.agriculturalsystem.common.PageResult;
+import com.ssm.agriculturalsystem.common.enums.Granularity;
+import com.ssm.agriculturalsystem.dto.CurvePoint;
+import com.ssm.agriculturalsystem.dto.SensorExtremes;
 import com.ssm.agriculturalsystem.entity.Sensor;
 import com.ssm.agriculturalsystem.mapper.SensorMapper;
 import com.ssm.agriculturalsystem.service.SensorService;
@@ -10,37 +14,39 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 传感器业务实现。
  *
- * <p>读路径采用 Cache-Aside（旁路缓存）：先查 Redis，命中直接返回；未命中查 MySQL，
- * 再把结果回写 Redis 并设置 TTL。缓存是**尽力而为**的——Redis 读/写异常只记 warn 日志、
- * 降级为直连数据库，绝不让缓存故障影响接口可用性。</p>
+ * <p>读路径采用 Cache-Aside：只有 list / 按棚屋 / 最近一条走 Redis；
+ * 时间段、曲线、极值直接查库（参数组合无限，缓存命中率低又难失效）。</p>
  *
- * <p>两个读接口共用同一套缓存读写方法（{@link #getCache} / {@link #putCache}），
- * 区别只在 key 与 TTL。key 与 TTL 的约定见 {@code docs/PROJECT-STRUCTURE.md} §2.9。</p>
+ * <p>写路径（上报单条/批量、删除）成功后调用 {@link #evictAfterWrite(Collection)}：
+ * 列表缓存必然受影响，按棚屋与最近一条只清受影响的那几个 houseId。</p>
  */
 @Slf4j
 @Service
 public class SensorServiceImpl implements SensorService {
 
-    /**
-     * 全量列表缓存 key。
-     *
-     * <p>命名规范：{@code greenhouse:<模块>:<业务>[:<标识>]}，全小写、冒号分层、不加随机后缀。
-     * 与 {@code ConnectionTest} 用的 {@code greenhouse:test:} 前缀区分开，便于运维按前缀清理。</p>
-     */
     private static final String KEY_SENSOR_LIST = "greenhouse:sensor:list";
-
-    /** 按棚屋查询的 key 前缀，完整 key 为 {@code greenhouse:sensor:house:<houseId>}。 */
     private static final String KEY_SENSOR_HOUSE_PREFIX = "greenhouse:sensor:house:";
+    private static final String KEY_SENSOR_LATEST_SUFFIX = ":latest";
 
-    /** 复用的反序列化类型：两个接口返回的都是 {@code List<Sensor>}。 */
+    /** 小时/天两种粒度的 DATE_FORMAT 格式串（在 MySQL 侧格式化，避免把整段数据拉到应用层）。 */
+    private static final String PATTERN_HOUR = "%Y-%m-%d %H:00:00";
+    private static final String PATTERN_DAY = "%Y-%m-%d";
+
     private static final TypeReference<List<Sensor>> SENSOR_LIST_TYPE = new TypeReference<>() {
+    };
+    private static final TypeReference<Sensor> SENSOR_TYPE = new TypeReference<>() {
     };
 
     @Autowired
@@ -52,13 +58,16 @@ public class SensorServiceImpl implements SensorService {
     @Autowired
     ObjectMapper objectMapper;
 
-    /** 列表缓存存活秒数；<= 0 表示不写缓存（只读不写，便于临时关闭）。 */
     @Value("${app.cache.sensor-list-ttl-seconds:60}")
     private long listCacheTtlSeconds;
 
-    /** 按棚屋查询的缓存存活秒数；<= 0 表示不写缓存。 */
     @Value("${app.cache.sensor-house-ttl-seconds:300}")
     private long houseCacheTtlSeconds;
+
+    @Value("${app.cache.sensor-latest-ttl-seconds:30}")
+    private long latestCacheTtlSeconds;
+
+    // ==================== 读 ====================
 
     @Override
     public List<Sensor> listSensor() {
@@ -66,7 +75,6 @@ public class SensorServiceImpl implements SensorService {
         if (cached != null) {
             return cached;
         }
-
         List<Sensor> sensors = sensorMapper.listSensor();
         putCache(KEY_SENSOR_LIST, sensors, listCacheTtlSeconds, "传感器列表");
         return sensors;
@@ -79,18 +87,112 @@ public class SensorServiceImpl implements SensorService {
         if (cached != null) {
             return cached;
         }
-
         List<Sensor> sensors = sensorMapper.selectByHouseId(houseId);
-        // 空列表同样缓存：避免「该棚暂无数据」时每次都穿透到数据库
         putCache(key, sensors, houseCacheTtlSeconds, "棚屋传感器列表");
         return sensors;
     }
 
+    @Override
+    public PageResult<Sensor> pageByHouseAndRange(Long houseId, LocalDateTime from,
+                                                  LocalDateTime to, int page, int size) {
+        long total = sensorMapper.countByHouseAndRange(houseId, from, to);
+        if (total == 0) {
+            return new PageResult<>(0, page, size, List.of());
+        }
+        int offset = (page - 1) * size;
+        List<Sensor> list = sensorMapper.pageByHouseAndRange(houseId, from, to, offset, size);
+        return new PageResult<>(total, page, size, list);
+    }
+
+    @Override
+    public Sensor latestByHouse(Long houseId) {
+        String key = latestKey(houseId);
+        Sensor cached = getCache(key, SENSOR_TYPE, "棚屋最新数据");
+        if (cached != null) {
+            return cached;
+        }
+        Sensor latest = sensorMapper.latestByHouse(houseId);
+        // 不缓存 null：没有数据时下次仍查库；一旦有上报，evictAfterWrite 会清掉这个 key
+        if (latest != null) {
+            putCache(key, latest, latestCacheTtlSeconds, "棚屋最新数据");
+        }
+        return latest;
+    }
+
+    @Override
+    public List<CurvePoint> curve(Long houseId, LocalDateTime from, LocalDateTime to, Granularity granularity) {
+        String pattern = granularity == Granularity.DAY ? PATTERN_DAY : PATTERN_HOUR;
+        return sensorMapper.curve(houseId, from, to, pattern);
+    }
+
+    @Override
+    public SensorExtremes extremes(Long houseId, LocalDateTime from, LocalDateTime to) {
+        return sensorMapper.extremes(houseId, from, to);
+    }
+
+    // ==================== 写 ====================
+
+    @Override
+    public Long report(Sensor sensor) {
+        sensorMapper.upsert(sensor);
+        evictAfterWrite(Set.of(sensor.getHouseId()));
+        log.debug("上报传感器数据，houseId={}，time={}，id={}", sensor.getHouseId(), sensor.getTime(), sensor.getId());
+        return sensor.getId();
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public int reportBatch(List<Sensor> sensors) {
+        int rows = sensorMapper.batchUpsert(sensors);
+        // 清缓存与写库同一事务：万一提交失败，也只是多清一次（冷缓存是安全方向），不会留下脏缓存
+        Set<Long> houseIds = new LinkedHashSet<>();
+        for (Sensor sensor : sensors) {
+            houseIds.add(sensor.getHouseId());
+        }
+        evictAfterWrite(houseIds);
+        log.debug("批量上报 {} 条，影响 {} 行，涉及棚屋 {}", sensors.size(), rows, houseIds);
+        return rows;
+    }
+
+    @Override
+    public int deleteById(Long id) {
+        Sensor existing = sensorMapper.selectById(id);
+        if (existing == null) {
+            return 0;
+        }
+        int rows = sensorMapper.deleteById(id);
+        if (rows > 0) {
+            evictAfterWrite(Set.of(existing.getHouseId()));
+            log.debug("删除传感器数据，id={}，houseId={}", id, existing.getHouseId());
+        }
+        return rows;
+    }
+
+    // ==================== 缓存 ====================
+
     /**
-     * 通用缓存读取。返回 {@code null} 表示「未命中或不可用」，调用方应回落查库。
+     * 写操作后清理受影响的缓存。
      *
-     * <p>空列表是**有效值**，会被序列化成 {@code []} 正常返回，不会被当成未命中。</p>
+     * <p>列表缓存必然受影响；按棚屋与最近一条只清涉及的那些棚屋，避免把无关缓存一起打掉。
+     * 宁可多清不可漏清——事务回滚时最多白清一次。</p>
      */
+    private void evictAfterWrite(Collection<Long> houseIds) {
+        deleteKey(KEY_SENSOR_LIST, "传感器列表");
+        if (houseIds == null) {
+            return;
+        }
+        Set<Long> distinct = new LinkedHashSet<>(houseIds);
+        distinct.remove(null);
+        for (Long houseId : distinct) {
+            deleteKey(KEY_SENSOR_HOUSE_PREFIX + houseId, "棚屋传感器列表");
+            deleteKey(latestKey(houseId), "棚屋最新数据");
+        }
+    }
+
+    private String latestKey(Long houseId) {
+        return KEY_SENSOR_HOUSE_PREFIX + houseId + KEY_SENSOR_LATEST_SUFFIX;
+    }
+
     private <T> T getCache(String key, TypeReference<T> type, String label) {
         try {
             String json = stringRedisTemplate.opsForValue().get(key);
@@ -101,13 +203,11 @@ public class SensorServiceImpl implements SensorService {
             log.debug("{}命中缓存，key={}", label, key);
             return value;
         } catch (Exception e) {
-            // 缓存读失败（Redis 不可达、旧数据格式不兼容等）一律降级查库，不向上抛
             log.warn("读取{}缓存失败，降级查库，key={}，原因={}", label, key, e.getMessage());
             return null;
         }
     }
 
-    /** 通用缓存回写；失败只记日志，不影响本次请求结果。 */
     private void putCache(String key, Object value, long ttlSeconds, String label) {
         if (ttlSeconds <= 0) {
             return;
@@ -121,7 +221,6 @@ public class SensorServiceImpl implements SensorService {
         }
     }
 
-    /** 删除单个 key；失败只记日志。 */
     private void deleteKey(String key, String label) {
         try {
             stringRedisTemplate.delete(key);
@@ -142,5 +241,6 @@ public class SensorServiceImpl implements SensorService {
             return;
         }
         deleteKey(KEY_SENSOR_HOUSE_PREFIX + houseId, "棚屋传感器列表");
+        deleteKey(latestKey(houseId), "棚屋最新数据");
     }
 }

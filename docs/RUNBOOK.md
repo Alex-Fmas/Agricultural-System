@@ -82,6 +82,19 @@ curl -s http://localhost:8080/api/user/1                 # 单个用户
 curl -s http://localhost:8080/api/user/999                # HTTP 200 但 code=404 用户不存在
 curl -s -X PUT -H "Content-Type: application/json" \
   -d '{"nickname":"新昵称"}' http://localhost:8080/api/user/3/nickname
+
+# 传感器上报 / 查询 / 删除
+curl -s -X POST -H "Content-Type: application/json" \
+  -d '{"houseId":1,"temperature":25.5,"humidity":60,"time":"2026-11-10T10:00:00"}' \
+  http://localhost:8080/api/sensor
+curl -s "http://localhost:8080/api/sensor/range?houseId=1&from=2026-11-10T00:00:00&to=2026-11-11T00:00:00&page=1&size=100"
+curl -s http://localhost:8080/api/sensor/latest/1
+curl -s "http://localhost:8080/api/sensor/curve?houseId=1&from=2026-11-10T00:00:00&to=2026-11-11T00:00:00&granularity=HOUR"
+curl -s "http://localhost:8080/api/sensor/extremes?houseId=1&from=2026-11-10T00:00:00&to=2026-11-11T00:00:00"
+curl -s -X POST -H "Content-Type: application/json" \
+  -d '[{"houseId":1,"temperature":25.5,"humidity":60,"time":"2026-11-10T10:00:00"},{"houseId":2,"temperature":23.1,"humidity":55,"time":"2026-11-10T10:00:00"}]' \
+  http://localhost:8080/api/sensor/batch
+curl -s -X DELETE http://localhost:8080/api/sensor/4
 ```
 
 > ⚠️ 路径**必须带 `/api`**。`/sensor/list` 是旧路径，现在会因为没有映射而落到兜底异常，返回 500「服务器内部错误」——看到这个先检查路径，别去查 SQL。
@@ -114,14 +127,16 @@ npm run dev        # http://localhost:5173
 
 ```bash
 docker compose up -d          # 必须先起基础设施
-./mvnw test                   # ConnectionTest(2) + SysUserServiceTest(9)
+./mvnw test                   # 全部 35 个：Connection(2) + SensorApi(14) + UserService(9) + UserController(10)
 ./mvnw test -Dtest=ConnectionTest#testMySQLConnection   # 单方法
+./mvnw test -Dtest=SensorApiTest                        # 只跑传感器接口（上报/查询/缓存）
 ./mvnw test -Dtest=SysUserServiceTest                   # 只跑用户服务
 ./mvnw test -Dtest=SysUserControllerTest                # 只跑用户接口（MockMvc）
 ```
 
 - `ConnectionTest` 断言 `DATABASE()` 等于 `greenhouse`，换库/换内存数据库都要改断言。
 - `SysUserServiceTest` 标了 `@Transactional`，跑完自动回滚；它依赖 `sql/console_2.sql` 的演示账号（断言列表里有 admin/operator/user），库被清空过就先导一次脚本。
+- `SensorApiTest` 与 `SysUserControllerTest` 同样 `@Transactional` 回滚；它们会写库再断言，跑完 `sensor` 表仍应是 3 条种子数据。
 
 ---
 
@@ -202,6 +217,10 @@ docker run -d -p 8081:80 --add-host=host.docker.internal:host-gateway greenhouse
 | 该棚没数据，接口返回 `code=404`「没有找到传感器数据」 | 正常业务语义：按棚屋查为空即 404 业务码 | 想确认是真的没数据：`SELECT COUNT(*) FROM sensor WHERE house_id = ?` |
 | 页面报错但 curl 看 HTTP 是 200 | body 里 `code=404`，前端只判了 HTTP 状态 | 前端改成判 `code === 200`（这是本项目约定） |
 | 改密码返回 `code=400`「原密码不正确」，但 HTTP 是 200 | 业务失败按约定只改 body.code，不改编 HTTP 状态 | 用 `admin123`/`operator123`/`user123` 试；确认账号没被改过密码 |
+| 上报/查询返回 HTTP 400「查询跨度不能超过 7 天」 | 明细与小时曲线的跨度上限是 7 天（天曲线 90 天） | 缩小 `from`~`to`，或改用 `granularity=DAY` |
+| 上报返回 HTTP 400「采集时间不能晚于当前时间」 | 设备时钟超前超过 1 分钟被拦 | 校准设备时间；补历史数据请传过去的时间 |
+| 同一条数据重复上报，库里只有一行 | 正常：`(house_id,time)` 唯一键 + upsert，以最后上报的为准 | 想留多条就把时间精确到毫秒区分 |
+| 曲线返回空数组 | 该时间段内没有数据（不是错误） | 先确认 `range` 查询有数据、时间段覆盖正确 |
 | 用户接口 400「新密码长度需为 6~32 个字符」 | 请求体字段约束（`@Size`）拦下的 | 新密码至少 6 位；这是 Controller 层校验，不是 DB 限制 |
 | 改了数据库，列表接口还是旧值 | 列表缓存没到期（TTL 60s） | `redis-cli DEL greenhouse:sensor:list` |
 | 改了数据库，按棚屋接口还是旧值 | 该棚缓存没到期（TTL **300s**） | `redis-cli DEL greenhouse:sensor:house:<id>` |
@@ -216,6 +235,8 @@ docker run -d -p 8081:80 --add-host=host.docker.internal:host-gateway greenhouse
 |---|---|---|
 | 500，日志 `Table 'greenhouse.sensor' doesn't exist` | 旧数据卷、初始化脚本未执行的残留环境；或手工删过表 | `docker compose down -v && docker compose up -d`；或按 STRUCTURE §4.2 手工导入 |
 | `Table 'greenhouse.sys_user' doesn't exist` / 用户测试报错 | 老数据卷里只有 sensor 表，`console_2.sql` 没执行过 | `docker exec -i agri-inventory-mysql mysql --default-character-set=utf8mb4 -uroot -p123456 greenhouse < sql/console_2.sql` |
+| 上报报错 `Duplicate entry ... for key 'sensor.uk_house_time'` | 老库缺唯一键或代码走了普通 INSERT | 当前 upsert 不该出现；确认库结构已升级（见 STRUCTURE §2.7 的 ALTER） |
+| 老库的 `time` 是秒级、没有唯一键 | 数据卷建于结构升级之前 | 执行 STRUCTURE §2.7 的三条 ALTER（改 `DATETIME(3)`、加唯一键、删冗余索引） |
 | 中文昵称在接口里变成 `ç³»ç»Ÿ...` 乱码 | 手工导入 SQL 时没加 `--default-character-set=utf8mb4`，客户端按 latin1 解释了 UTF-8 字节，数据被双重编码 | 带 `--default-character-set=utf8mb4` 重导一次 `console_2.sql`（幂等，会覆盖昵称） |
 | 500，日志 `Communications link failure` | MySQL 未起 / 3306 被占 | `docker compose up -d`；`docker ps` |
 | 改了 `sql/*.sql` 没生效 | 脚本只在卷首次创建时执行 | `docker compose down -v && docker compose up -d` |

@@ -20,7 +20,7 @@
 | 后端 | Java 17 + Spring Boot 4.0.9 + MyBatis 4.0.1 + MySQL 8 + Redis 7，Maven 单模块 |
 | 前端 | ⚠️ **临时测试脚手架**（React 19 + Vite 8，单文件 `App.tsx`），已定稿删除重写，不作为正式构成 |
 | 已实现功能 | 查询 `sensor` 全量、按 `house_id` 查询，以 JSON 返回；临时页面可点「查询」展示全量 |
-| 接口数量 | 8 个：传感器 2 个（`/api/sensor/list`、`/api/sensor/house/{id}`）、用户 6 个（`/api/user/**`），另有探活 `/api/hello/sayHello` |
+| 接口数量 | 15 个：传感器 9 个（查询 6 + 上报 2 + 删除 1）、用户 6 个，另有探活 `/api/hello/sayHello` |
 | 页面数量 | 1 个临时页：`/`（Vite dev 5173），随旧前端一起废弃 |
 | 端口 | 3306 MySQL、6379 Redis、8080 后端、（临时）5173 前端 dev |
 | 缓存 | Redis 旁路缓存（Cache-Aside）：`greenhouse:sensor:list`（60s）、`greenhouse:sensor:house:<id>`（300s），规范见 §2.9 |
@@ -68,23 +68,30 @@ Agricultural-System/
     │   │   ├── AgriculturalSystemApplication.java   # 唯一启动类
     │   │   ├── common/
     │   │   │   ├── Result.java                      # 统一响应信封（success / error 静态工厂）
-    │   │   │   ├── GlobalExceptionHandler.java      # 全局异常兜底（含参数校验异常 → 400）
+    │   │   │   ├── PageResult.java                  # 分页信封 {total,page,size,list}
+    │   │   │   ├── GlobalExceptionHandler.java      # 全局异常兜底（参数校验/BizException → 400）
+    │   │   │   ├── exception/
+    │   │   │   │   └── BizException.java            # 参数类校验失败主动抛，HTTP 对齐枚举 code
     │   │   │   ├── config/
     │   │   │   │   └── PasswordEncoderConfig.java   # BCryptPasswordEncoder Bean（只引 crypto，不引 security starter）
     │   │   │   └── enums/
     │   │   │       ├── ResultCode.java              # 业务码 + 提示语枚举
-    │   │   │       └── RoleEnum.java                # 角色白名单 ADMIN / OPERATOR / USER
+    │   │   │       ├── RoleEnum.java                # 角色白名单 ADMIN / OPERATOR / USER
+    │   │   │       └── Granularity.java             # 曲线粒度 HOUR / DAY
     │   │   ├── controller/
-    │   │   │   ├── SensorController.java            # 传感器接口：/api/sensor/list、/api/sensor/house/{id}
+    │   │   │   ├── SensorController.java            # 传感器 9 个接口：查询 6 + 上报 2 + 删除 1
     │   │   │   ├── SysUserController.java           # 用户接口：/api/user/**（全部输入校验都在这一层）
     │   │   │   └── HelloController.java             # 探活接口：/api/hello/sayHello（返回纯字符串）
     │   │   ├── dto/
     │   │   │   ├── UpdateNicknameRequest.java       # record + @NotBlank/@Size
     │   │   │   ├── ChangePasswordRequest.java       # record：旧密码 + 新密码（6~32 位）
     │   │   │   ├── UpdateEnabledRequest.java        # record：Boolean enabled（@NotNull）
-    │   │   │   └── UpdateRoleRequest.java           # record：role（非空，白名单由 Controller 判）
+    │   │   │   ├── UpdateRoleRequest.java           # record：role（非空，白名单由 Controller 判）
+    │   │   │   ├── SensorReportRequest.java         # record：上报体（houseId/温/湿/time，带范围约束）
+    │   │   │   ├── CurvePoint.java                  # record：曲线点（bucket + count + 均值/极值）
+    │   │   │   └── SensorExtremes.java              # record：极值（无时间字段，isEmpty 不序列化）
     │   │   ├── service/
-    │   │   │   ├── SensorService.java               # 接口：查询 + 清缓存
+    │   │   │   ├── SensorService.java               # 接口：查询 6 + 上报 2 + 删除 + 清缓存
     │   │   │   ├── SysUserService.java              # 接口：用户查询 / 改昵称 / 改密码 / 启停 / 改角色
     │   │   │   └── impl/
     │   │   │       ├── SensorServiceImpl.java       # 实现：Cache-Aside（Redis → MySQL）
@@ -103,6 +110,8 @@ Agricultural-System/
     │       └── templates/                           # 空目录（无模板引擎依赖，未使用）
     └── test/java/com/ssm/agriculturalsystem/
         ├── ConnectionTest.java                      # 真实连接 MySQL / Redis
+        ├── SensorApiTest.java                       # 传感器接口 14 个用例（幂等/事务/缓存）
+        ├── SysUserControllerTest.java               # 用户接口 10 个用例（MockMvc）
         └── SysUserServiceTest.java                  # 用户服务 9 个用例（@Transactional 回滚）
 ```
 
@@ -230,22 +239,36 @@ app:
 
 ### 2.4 接口契约
 
-**业务接口（2 个，统一 `/api/sensor` 前缀）**
+**传感器接口（9 个，统一 `/api/sensor` 前缀）**
 
-| 方法 | 路径 | 参数 | 成功返回 | 失败 |
+| 方法 | 路径 | 参数 / 请求体 | 成功 | 失败 |
 |---|---|---|---|---|
-| GET | `/api/sensor/list` | — | `code=200`，全量 `List<Sensor>` | 500（库不可用） |
-| GET | `/api/sensor/house/{houseId}` | `houseId` 正整数（`Long`，与表 `bigint` 对齐） | `code=200`，该棚屋 `List<Sensor>` | 无数据 → `code=404` +「没有找到传感器数据」（HTTP 仍 200）；非数字 → 400「参数类型错误：houseId」；`≤ 0` → 400「houseId 必须为正整数」 |
+| GET | `/list` | — | 全量 `List<Sensor>` | — |
+| GET | `/house/{houseId}` | `houseId` 正整数（`Long`） | 该棚屋 `List<Sensor>` | 无数据 → code 404 |
+| GET | `/latest/{houseId}` | 同上 | 时间最新的一条 | 无数据 → code 404 |
+| GET | `/range` | `houseId`、`from`、`to`（ISO，如 `2026-11-01T00:00:00`）、`page`(默认1)、`size`(默认100) | `PageResult{total,page,size,list}` | 跨度 >7 天 / from≥to / size 超限 → **HTTP 400** |
+| GET | `/curve` | `houseId`、`from`、`to`、`granularity=HOUR|DAY` | `List<CurvePoint>`（bucket、count、均值/极值） | 粒度非法 / 小时跨度>7天 / 天跨度>90天 → **HTTP 400** |
+| GET | `/extremes` | `houseId`、`from`、`to` | `{max/minTemperature,max/minHumidity}` | 空区间 → code 404；跨度超限 → **HTTP 400** |
+| POST | `/`（即 `/api/sensor`） | `{houseId,temperature,humidity,time}` | 记录 `id` +「上报成功」 | 温度/湿度越界、时间在未来、缺字段 → **HTTP 400** |
+| POST | `/batch` | 数组，**1~500 条** | 提交条数 +「已上报 N 条」 | 超 500 / 任一条非法 → **HTTP 400**，整批回滚 |
+| DELETE | `/{id}` | `id` 正整数 | 「已删除」 | id 不存在 → code 404 |
 
 ```
-GET  http://localhost:8080/api/sensor/list
-GET  http://localhost:8080/api/sensor/house/1
+GET    http://localhost:8080/api/sensor/list
+GET    http://localhost:8080/api/sensor/house/1
+GET    http://localhost:8080/api/sensor/range?houseId=1&from=2026-11-01T00:00:00&to=2026-11-02T00:00:00&page=1&size=100
+GET    http://localhost:8080/api/sensor/latest/1
+GET    http://localhost:8080/api/sensor/curve?houseId=1&from=2026-11-01T00:00:00&to=2026-11-02T00:00:00&granularity=HOUR
+DELETE http://localhost:8080/api/sensor/12
+POST   http://localhost:8080/api/sensor          {"houseId":1,"temperature":25.5,"humidity":60.0,"time":"2026-11-01T10:00:00"}
+POST   http://localhost:8080/api/sensor/batch    [{...},{...}]
 ```
 
-**`/house/{houseId}` 的两条语义约定**：
+**三条贯穿性约定**：
 
-1. **`@NotNull` 在这里没有意义**：路径段缺失时根本匹配不到路由。真正的输入保证是「非数字由类型转换拦 → 400」+「`@Positive` 拦 0/负数 → 400」，两者都由 `GlobalExceptionHandler` 转成统一信封。
-2. **查不到时返回业务 404，但 HTTP 仍是 200**：Controller 里 `sensors == null || sensors.isEmpty()` 就返回 `Result.error(ResultCode.SENSOR_NOT_FOUND)`，body 是 `{"code":404,"message":"没有找到传感器数据"}`。**看业务结果必须读 body 的 `code`，不能只看 HTTP 状态**——本项目只有抛异常时 HTTP 状态才与 code 对齐。
+1. **上报幂等**：表有唯一键 `(house_id, time)`（`time` 为 `DATETIME(3)`，毫秒精度），重复上报走 `INSERT ... ON DUPLICATE KEY UPDATE`，**以新数据为准并返回成功**，同一时间点永远只有一行。
+2. **HTTP 400 vs body code**：请求本身写错（越界、跨度超限、时间在未来、粒度非法）→ 抛 `BizException`，**HTTP 变 400**；而「查不到数据」是正常业务结果 → `Result.error(...)`，**HTTP 仍 200**，body 里 `code=404`。前端必须判 `code`。
+3. **`@NotNull` 对路径参数无意义**：路径段缺失根本匹配不到路由。真正的保证是「非数字由类型转换拦 → 400」+「`@Positive` 拦 0/负数 → 400」。
 
 **用户接口（`/api/user`，6 个）**
 
@@ -350,9 +373,11 @@ GET  http://localhost:8080/api/sensor/house/1
 | `MethodArgumentTypeMismatchException` | 400 | `PARAM_TYPE_ERROR` | 参数类型错误：xxx |
 | `HandlerMethodValidationException` | 400 | `PARAM_ERROR` | 取第一条约束消息，如「houseId 必须为正整数」 |
 | `MethodArgumentNotValidException` | 400 | `PARAM_ERROR` | 取请求体首个字段错误，如「新密码长度需为 6~32 个字符」 |
+| `BizException`（Controller 主动抛） | 取枚举 code（4xx/5xx） | 同枚举 | 自定义提示，如「查询跨度不能超过 7 天」 |
 | `Exception`（兜底） | 500 | `SERVER_ERROR` | 服务器内部错误（不泄露堆栈） |
 
 - `HandlerMethodValidationException` 是 **Spring 6.1+ 内置方法校验**抛出的异常（`@PathVariable @Positive` 这类）。**不注册这个 handler，它会被兜底吞成 500**——这就是加参数校验时必须同时加 handler 的原因。
+- `BizException` 是「请求写错了」的主动通道：跨度超限、时间在未来、粒度非法等**组合/相对时间校验**都抛它，HTTP 状态对齐枚举 code（400）。而「查不到数据」不抛异常，直接返回 200 + `code=404`，两者边界见 §2.4。
 - `MethodArgumentNotValidException` 管**请求体字段约束**（`@RequestBody @Valid` + record 上的 `@NotBlank/@Size/@NotNull`），与上一条是两条独立路径，两条都要注册，缺一个就会被兜底成 500。
 - 前两类与 `MISSING_PARAM` 主要给以后的 POST / 带查询参数接口准备；当前 `/house/{houseId}` 会用到 `PARAM_TYPE_ERROR` 与 `PARAM_ERROR`。
 - ⚠️ **已知副作用（实测确认）**：兜底 `Exception` 会把框架层的 `NoResourceFoundException`（未知路径）和 `HttpRequestMethodNotSupportedException`（如 `POST /api/sensor/list`）一起吞成 **500**，而语义上应分别是 404 / 405。修法很简单（补两个 `@ExceptionHandler` + 枚举加 `METHOD_NOT_ALLOWED(405)`），但按当前计划留到补齐接口时一起处理，详见 §4.3 ②。
@@ -367,9 +392,9 @@ CREATE TABLE `sensor` (
   `house_id`    bigint       NOT NULL COMMENT '棚屋ID',
   `temperature` decimal(5,2) DEFAULT NULL COMMENT '温度',
   `humidity`    decimal(5,2) DEFAULT NULL COMMENT '湿度',
-  `time`        datetime     NOT NULL COMMENT '采集时间',
+  `time`        datetime(3)  NOT NULL COMMENT '采集时间（毫秒）',
   PRIMARY KEY (`id`),
-  KEY `idx_house_time` (`house_id`, `time`)
+  UNIQUE KEY `uk_house_time` (`house_id`, `time`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
@@ -389,13 +414,26 @@ CREATE TABLE `sensor` (
 
 也就是说：**换机器 / 新人 clone 后执行 `docker compose up -d` 即可拿到完整可用的库**，不再需要手工建表。若已有数据卷想验证脚本有效性，只能走 `down -v` 重建（会清数据），或手动 `docker exec -i ... mysql < sql/console_1.sql`（表已存在会报错，需先 `DROP TABLE`）。
 
-**脚本已实测通过**：在空库中执行后得到 `id` 1~3 的 3 行数据，表结构（含 `idx_house_time` 索引、collation `utf8mb4_0900_ai_ci`）与当前线上表完全一致。
+**表结构的两个关键点**：
+
+- `time` 是 `DATETIME(3)`（毫秒）。MySQL 只存到毫秒，纳秒会被截断，唯一约束按截断后的值判重。
+- `UNIQUE KEY uk_house_time (house_id, time)` 既承担**上报幂等**（重复上报覆盖），也直接支撑「按棚屋 + 时间范围」查询；因此**不再保留普通的 `idx_house_time`**（同样两列，纯属重复写放大）。
+
+已有数据卷要升级到新结构（`console_1.sql` 只在新卷生效）：
+
+```sql
+ALTER TABLE sensor MODIFY COLUMN `time` DATETIME(3) NOT NULL COMMENT '采集时间（毫秒）';
+ALTER TABLE sensor ADD UNIQUE KEY uk_house_time (house_id, `time`);
+ALTER TABLE sensor DROP INDEX idx_house_time;   -- 若老表存在这个冗余索引
+```
+
+**脚本已实测通过**：在空库中执行后得到 `id` 1~3 的 3 行数据，表结构（唯一键 + `utf8mb4_0900_ai_ci`）与当前线上表一致。
 
 ⚠️ **环境里还有一个遗留库 `greenhouse_db`**（与业务库 `greenhouse` 名字不同）：内含 `greenhouse`、`monitor_data`、`sensor` 三张表、6 行数据，是早期试错留下的，**当前代码完全不访问它**。查 `SHOW DATABASES` 时看到它不必困惑；确认无用后可 `DROP DATABASE greenhouse_db`（属于破坏性操作，需本人确认后再执行）。
 
 ### 2.8 测试
 
-三个测试类，都是 `@SpringBootTest`，**真实集成检查，不是 mock**。
+四个测试类，都是 `@SpringBootTest`，**真实集成检查，不是 mock**，共 35 个用例。
 
 **`ConnectionTest`**（2 个用例）：
 
@@ -403,6 +441,8 @@ CREATE TABLE `sensor` (
 - `testRedisConnection`：写入 `greenhouse:test:<uuid>`、读回校验、`finally` 中删除。
 
 **`SysUserServiceTest`**（9 个用例）：覆盖查询命中/未命中、列表含三个角色且按 id 升序、改昵称、改密码（断言落库是 `$2` 前缀哈希、`matches` 通过、旧密码失效）、启停、改角色、id 不存在时四个写方法都返回 0、JSON 不含 `password`、`RoleEnum` 白名单。
+
+**`SensorApiTest`**（14 个用例，MockMvc）：覆盖上报幂等（同 house+time 两次 → 1 行且值被覆盖）、未来时间 400、温湿度越界 400、批量 3 条全部落库、批量任一条非法整批回滚、超 500 条 400、时间段分页与跨度超限、latest 按 time、曲线 HOUR/DAY 聚合值、极值不带时间字段、删除两次的 200/404、写后缓存 key 被清除。
 
 **`SysUserControllerTest`**（10 个用例）：`@AutoConfigureMockMvc`，断言 HTTP 层行为——列表不含 `password`、查不到返回 `code=404` 但 HTTP 200、`id=0` 返回 400、昵称空白 400、旧密码错 / 新旧相同 / 新密码过短、改密成功后 `matches` 生效且旧密码失效、启停、非法角色不落库。同样 `@Transactional` 回滚。类上标了 `@Transactional`，**每个用例执行完自动回滚**，不会污染 `sql/console_2.sql` 的演示账号；`@BeforeEach` 用 `JdbcTemplate` 插入专用账号 `svc_test_user`。
 
@@ -414,32 +454,30 @@ Redis 在本项目里**只做缓存，不做数据源**。唯一使用方是 `Se
 
 #### 2.9.1 实现
 
-两个读接口共用同一对通用方法，只是 key 与 TTL 不同：
-
-```
-listSensor()
-  ├─ getCache("greenhouse:sensor:list", List<Sensor>)
-  │     ├─ 命中：Jackson 反序列化 → 直接返回（不碰 MySQL）
-  │     └─ 未命中 / 异常：返回 null，继续往下
-  ├─ sensorMapper.listSensor()  ── 查 MySQL
-  └─ putCache(key, list, 60s)   ── SET key=JSON, TTL=60s（失败只记 warn）
-
-selectByHouseId(houseId)
-  ├─ getCache("greenhouse:sensor:house:" + houseId, List<Sensor>)
-  ├─ sensorMapper.selectByHouseId(houseId)
-  └─ putCache(key, list, 300s)
-```
+三类查询走 Redis，其余（时间段/曲线/极值）直接查库：
 
 | 接口 | key | TTL（配置项） | 默认值 |
 |---|---|---|---|
-| `listSensor` | `greenhouse:sensor:list` | `app.cache.sensor-list-ttl-seconds` | 60s |
-| `selectByHouseId` | `greenhouse:sensor:house:<houseId>` | `app.cache.sensor-house-ttl-seconds` | 300s |
+| `/list` | `greenhouse:sensor:list` | `app.cache.sensor-list-ttl-seconds` | 60s |
+| `/house/{id}` | `greenhouse:sensor:house:<id>` | `app.cache.sensor-house-ttl-seconds` | 300s |
+| `/latest/{id}` | `greenhouse:sensor:house:<id>:latest` | `app.cache.sensor-latest-ttl-seconds` | 30s |
+| `/range`、`/curve`、`/extremes` | **不缓存** | — | — |
 
-- 注入的三个 Bean：`SensorMapper`、`StringRedisTemplate`、`ObjectMapper`（Boot 自动配置）。
-- 泛型反序列化用常量 `SENSOR_LIST_TYPE = new TypeReference<List<Sensor>>() {}`，两个接口复用。
-- TTL **配成 <= 0 时跳过写缓存**，等同于「只读不写」，可用于线上临时关缓存排查问题而不改代码。
-- 空列表会被序列化成 `[]` 正常缓存（防穿透）——**`/house/999` 这种「该棚暂无数据」也会写一份空数组**，所以重复请求不存在的数据不会再打到 MySQL（Controller 仍按 `isEmpty` 返回 404 业务码）。`null` 在本方法里只表示「未命中」。
-- 缓存失效入口：`evictListCache()` 与 `evictHouseCache(houseId)`，供将来的写接口在事务提交后调用（列表与对应棚屋两个 key 都要清）。
+为什么 range/curve/extremes 不缓存：参数组合是无限的（任意 houseId × from × to × 粒度），命中率极低，还要按范围失效，成本远大于收益。
+
+**写操作后的缓存清理（`evictAfterWrite`）**：
+
+| 写操作 | 清理范围 |
+|---|---|
+| `report`（单条） | `sensor:list` + `sensor:house:<该id>` + `sensor:house:<该id>:latest` |
+| `reportBatch`（批量） | `sensor:list` + **去重后每个 houseId** 的两个 key |
+| `deleteById` | 先查出该条所属 houseId，删成功后清同样三类 |
+| 无数据（latest 查不到） | 不缓存 null，下次仍查库 |
+
+- 原则：**宁可多清不可漏清**。清缓存放在写库之后、同一事务内；即使事务回滚，也只是白清一次（冷缓存是安全方向），不会留下脏缓存。
+- 定时任务（尚未实现）以后写的是统计表，不影响这三个 key；若届时给曲线加缓存，任务必须同步清。
+- 泛型反序列化用常量 `SENSOR_LIST_TYPE` / `SENSOR_TYPE`；TTL 配成 `<= 0` 时跳过写缓存，可用于线上临时关缓存排查。
+- 空列表会缓存 `[]`（防穿透），`/house/999` 也会写空数组；`null` 只表示「未命中」。
 
 #### 2.9.2 规范（新增缓存时必须遵守）
 
@@ -637,6 +675,8 @@ function App() {
 | 接口路径 | `/api/sensor/list`、`/api/sensor/house/{houseId}`（类级 `@RequestMapping("/api/sensor")`） | `SensorController`；临时前端用相对路径 + Vite 代理 |
 | 探活路径 | `/api/hello/sayHello` | `HelloController`（返回纯字符串，不走 Result 信封） |
 | 用户接口路径 | `/api/user/list`、`/api/user/{id}`、`/api/user/{id}/nickname|password|enabled|role` | `SysUserController` |
+| 传感器写接口 | `POST /api/sensor`、`POST /api/sensor/batch`、`DELETE /api/sensor/{id}` | `SensorController` |
+| 查询上限 | 明细/小时曲线 7 天、天曲线 90 天、单页 500、单批 500 | `application.yaml` + `SensorController.MAX_BATCH_SIZE` |
 | 初始化脚本 | `sql/console_1.sql`（sensor）、`sql/console_2.sql`（sys_user） | 挂载为 `/docker-entrypoint-initdb.d`，按文件名字典序执行 |
 | 演示账号 | `admin/admin123`（ADMIN）、`operator/operator123`（OPERATOR）、`user/user123`（USER） | `sql/console_2.sql`，仅本地开发 |
 | 密码编码 | BCrypt，强度 10（哈希前缀 `$2a$10$`） | `common/config/PasswordEncoderConfig` |
@@ -648,31 +688,37 @@ function App() {
 | 业务码枚举 | `common/enums/ResultCode` | `Result` 所有静态工厂的唯一 code 来源 |
 | 缓存 key（列表） | `greenhouse:sensor:list` | `SensorServiceImpl.KEY_SENSOR_LIST` |
 | 缓存 key（按棚屋） | `greenhouse:sensor:house:<houseId>` | `SensorServiceImpl.KEY_SENSOR_HOUSE_PREFIX` |
-| 缓存 TTL | 列表 60s / 按棚屋 300s（`app.cache.sensor-list-ttl-seconds`、`sensor-house-ttl-seconds`） | `application.yaml` |
+| 缓存 key（最近一条） | `greenhouse:sensor:house:<houseId>:latest` | `SensorServiceImpl.KEY_SENSOR_LATEST_SUFFIX` |
+| 缓存 TTL | 列表 60s / 按棚屋 300s / 最近一条 30s | `application.yaml` |
 | 包根 | `com.ssm.agriculturalsystem` | 所有 Java 文件 |
 
 ### 4.2 初始化脚本（`sql/console_1.sql`，实际内容）
 
-仓库里已存在唯一初始化脚本，就是下面这段（`docker-compose.yml` 把它挂到 initdb.d，MySQL 首次建卷时自动执行）。**它带 `show` / `use` 控制台语句、且 `CREATE TABLE` 没有 `IF NOT EXISTS`**，前面 §2.7 已说明其影响：
+`docker-compose.yml` 把 `./sql` 挂到 initdb.d，MySQL 首次建卷时按文件名字典序执行。`console_1.sql` 现在已改为**幂等**（`CREATE TABLE IF NOT EXISTS` + `ON DUPLICATE KEY UPDATE`），重复执行不会报 1050：
 
 ```sql
 show databases;
 use greenhouse;
 show tables ;
-CREATE TABLE sensor (
+CREATE TABLE IF NOT EXISTS sensor (
                         id BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '主键',
                         house_id BIGINT NOT NULL COMMENT '房屋ID',
                         temperature DECIMAL(5,2) COMMENT '温度',
                         humidity DECIMAL(5,2) COMMENT '湿度',
-                        `time` DATETIME NOT NULL COMMENT '采集时间',
-                        INDEX idx_house_time (house_id, `time`)
+                        `time` DATETIME(3) NOT NULL COMMENT '采集时间（毫秒）',
+                        UNIQUE KEY uk_house_time (house_id, `time`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 INSERT INTO sensor (house_id, temperature, humidity, `time`) VALUES
                                                                  (1, 25.60, 48.20, '2026-11-10 08:30:00'),
                                                                  (1, 26.10, 47.50, '2026-11-10 09:00:00'),
-                                                                 (2, 22.80, 55.30, '2026-11-10 09:00:00');
+                                                                 (2, 22.80, 55.30, '2026-11-10 09:00:00')
+ON DUPLICATE KEY UPDATE
+    temperature = VALUES(temperature),
+    humidity    = VALUES(humidity);
 ```
+
+> 开头三句 `show` / `use` 是控制台残留，不影响执行，可以删。
 
 在**已有数据卷**上手工执行（正常流程用不到，仅在表丢了/想重置时用）：
 
@@ -714,6 +760,8 @@ docker exec -i agri-inventory-mysql mysql --default-character-set=utf8mb4 -uroot
 6. **按棚屋查询无参数校验、无缓存** —— 已补：`spring-boot-starter-validation` + `@PathVariable @Positive` + `HandlerMethodValidationException` → 400；Service 增加 `greenhouse:sensor:house:<id>` 旁路缓存（300s），缓存读写抽成 `getCache` / `putCache` 供两个接口复用；`houseId` 全链路改为 `Long`；查不到时返回 `SENSOR_NOT_FOUND`（code 404 +「没有找到传感器数据」，HTTP 仍 200）。实测见 §2.9.4。
 
 7. **用户模块缺 Controller** —— 已补 `SysUserController`（6 个路由）+ `dto/` 下 4 个 record 请求体；校验全部落在 Controller（`@Positive`、`@Valid`、`passwordEncoder.matches`、`RoleEnum.isValid`）；新增 `MethodArgumentNotValidException` → 400 以覆盖请求体字段校验。测试见 §2.8。
+
+8. **传感器只有两个只读接口** —— 已补 7 个：单条/批量上报（`(house_id,time)` 唯一键 + upsert 幂等）、时间段分页、最近一条、物理删除、聚合曲线（实时 `GROUP BY`）、极值。写入统一走 `evictAfterWrite` 精确清缓存；参数类错误改抛 `BizException` 让 HTTP 稳定为 400。测试见 `SensorApiTest`（14 例）。
 
 #### ① `/api` 前缀 + 代理规则（已定方案，待新前端落实）
 
@@ -759,6 +807,16 @@ docker exec -i agri-inventory-mysql mysql --default-character-set=utf8mb4 -uroot
   2. **第二步（收紧）**：`SecurityFilterChain` 里放行 `/auth/**`，其余 `authenticated()`；**并且把 CORS 从 `@CrossOrigin` 迁到 Security 的 `cors(Customizer.withDefaults())` + `CorsConfigurationSource`** —— 否则 OPTIONS 预检请求会被 Security 先拦成 401，表现为「浏览器报 CORS 错误、后端看不出问题」，这是加 Security 后最常见的坑。
   3. 顺带：登录态若用 Redis 存 token（项目已有 Redis 依赖但业务未用），正好把闲置依赖用起来，别为鉴权再引新技术栈。
 
+#### ⑥ 定时任务（统计表）尚未实现
+
+- **现状**：按需求「先不做定时任务」，曲线接口 `/curve` 是**实时从 `sensor` 明细表 `GROUP BY` 聚合**的，靠 7 天（小时）/90 天（天）的跨度上限兜住性能。
+- **触发**：明细表涨到百万级后，即使有 `(house_id, time)` 索引，一次 7 天的小时曲线也要扫不少行；多个用户同时查会明显变慢。
+- **建议**（做的时候照这个来）：
+  1. 建 `sensor_hourly_stat` / `sensor_daily_stat`，`(house_id, bucket)` 唯一键，任务用 `INSERT ... SELECT ... GROUP BY` + `ON DUPLICATE KEY UPDATE` 写入，**保证重跑幂等**；
+  2. 小时任务 `@Scheduled(cron = "0 5 * * * *")` 聚合上一个完整小时；天任务从小时表二次聚合，不重复扫明细；
+  3. 单机够用；多实例部署要加互斥（ShedLock / DB 锁），否则两个节点重复跑（幂等但浪费）；
+  4. 改完后 `/curve` 数据源换成统计表，接口契约不变；届时若给曲线加缓存，任务必须同步清。
+
 #### 优先级汇总（2026-11-25 复核后）
 
 | 顺序 | 事项 | 状态 | 理由 | 成本 |
@@ -771,7 +829,8 @@ docker exec -i agri-inventory-mysql mysql --default-character-set=utf8mb4 -uroot
 | 2 | ② 接口补齐 + 404/405 映射 | 待做 | 用户计划后续开发；现有兜底会把 404/405 吞成 500 | 中（新接口 + 2 个 handler + 测试） |
 | 3 | ③ JDK 版本对齐 | 待做 | 只在多人/CI 场景才暴露 | 低（本地配置，或 pom 加 release） |
 | 4 | ④ 文档防漂移机制 | 待做 | 长期收益，靠约定而非代码 | 中（需坚持） |
-| 5 | ⑤ 加鉴权 | 待做 | 工作量最大，且是实验任务 4/5 的目标 | 高 |
+| 5 | ⑥ 定时任务 + 统计表 | 待做 | 曲线目前实时聚合，数据量大后需预计算 | 中（2 张表 + 1 个任务） |
+| 6 | ⑤ 加鉴权 | 待做 | 工作量最大，且是实验任务 4/5 的目标 | 高 |
 
 **不建议动的**：`@Mapper` 的写法、`Result` 信封的三字段结构（`code`/`message`/`data`，前端已按此约定）、三层分包方式、`sql/console_1.sql` 的文件名。它们是当前规模下的合理选择，改造收益低于沟通成本。
 

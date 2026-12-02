@@ -4,7 +4,7 @@ This file provides guidance to CodeBuddy Code when working with code in this rep
 
 ## 项目现状
 
-设施棚室监测系统（greenhouse monitoring）的后端工程：Spring Boot 4 + MyBatis + MySQL，**已打通「查库 → 出 JSON」的最小闭环**，当前有 2 个业务接口：`GET /api/sensor/list`（全量）与 `GET /api/sensor/house/{houseId}`（按棚屋），另有探活接口 `GET /api/hello/sayHello`。
+设施棚室监测系统（greenhouse monitoring）的后端工程：Spring Boot 4 + MyBatis + MySQL，**已打通「查库 → 出 JSON」的最小闭环**，当前有 15 个业务接口：传感器 9 个（查询 6 + 上报 2 + 删除 1）、用户 6 个，另有探活接口 `GET /api/hello/sayHello`。
 
 用户模块（表 `sys_user`）已完成 entity / mapper / service / controller 四层与测试，共 6 个接口。
 
@@ -71,11 +71,12 @@ npm install && npm run dev   # Vite dev server，5173；不起前端也可直接
 
 ```
 com.ssm.agriculturalsystem
-├── common/          Result、GlobalExceptionHandler（@RestControllerAdvice 兜底）
+├── common/          Result、PageResult、GlobalExceptionHandler
+│   ├── exception/   BizException（Controller 主动抛，HTTP 对齐枚举 code）
 │   ├── config/      PasswordEncoderConfig（BCrypt Bean）
-│   └── enums/       ResultCode（业务码）、RoleEnum（ADMIN/OPERATOR/USER 白名单）
+│   └── enums/       ResultCode、RoleEnum（ADMIN/OPERATOR/USER）、Granularity（HOUR/DAY）
 ├── controller/      SensorController、SysUserController、HelloController
-├── dto/             4 个 record 请求体（改昵称/改密码/启停/改角色），@Valid 校验
+├── dto/             用户 4 个 record + SensorReportRequest / CurvePoint / SensorExtremes，@Valid 校验
 ├── service/         SensorService / SysUserService → impl/ 两个实现
 ├── mapper/          SensorMapper、SysUserMapper（都标了 @Mapper）
 └── entity/          Sensor、SysUser（Lombok @Data）
@@ -87,6 +88,9 @@ com.ssm.agriculturalsystem
 
 - **返回一律走静态工厂 + 枚举**：只有 `Result.success(...)` / `Result.error(ResultCode.XXX, ...)` 两种入口，`ok` / `fail` 已删除。`error` 传自定义文案时会保留文案、code 取自枚举（如 `Result.error(ResultCode.MISSING_PARAM, "缺少必要参数 houseId")`）。**禁止 `new Result<>()` 手拼字段，禁止在业务代码里写裸 code 数字**；要新码就去 `common/enums/ResultCode` 加枚举项。
 - **Redis 是缓存，不是数据源**：`SensorServiceImpl` 两个读方法都走 Cache-Aside，共用私有 `getCache(key, typeRef)` / `putCache(key, value, ttl)`。key 与 TTL：`greenhouse:sensor:list`（60s）、`greenhouse:sensor:house:<houseId>`（300s，配置 `app.cache.sensor-house-ttl-seconds`）。缓存读写异常只 `log.warn` 并降级查库，**绝不允许把异常抛给调用方**。规范完整版见 `docs/PROJECT-STRUCTURE.md` §2.9，改缓存前必读，关键几条：key 用 `greenhouse:<模块>:<业务>[:<标识>]`、值存 JSON 必须带 TTL、空列表也要缓存、缓存代码只放 Service 层。
+- **上报幂等靠唯一键**：`sensor` 有 `UNIQUE KEY uk_house_time (house_id, time)`，`time` 是 `DATETIME(3)`（毫秒）。上报走 `INSERT ... ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id), ...`，重复上报覆盖旧值并返回成功，同一时间点只有一行。**改这个语义要先想清楚下游聚合**。
+- **写操作必须清缓存**：`SensorServiceImpl.evictAfterWrite(houseIds)` 统一清 `sensor:list` + 每个受影响棚屋的 `house:<id>` 与 `house:<id>:latest`；单条传 1 个 houseId，批量传去重集合，删除要**先查 houseId 再删**。range/curve/extremes 不缓存（参数组合无限）。
+- **HTTP 400 与 body code 的分工**：请求写错了（越界、跨度超限、时间在未来、粒度非法）→ 抛 `BizException`，HTTP 变 400；「查不到数据」是正常业务结果 → 200 + `code=404`。不要把所有失败都做成 200，也不要给 404 改成 HTTP 404（前端与测试都按 code 判）。
 - **写操作必须清缓存**：将来加「上报/修改/删除」接口，事务提交后调用 `evictListCache()` **和** `evictHouseCache(houseId)`，否则脏数据最长存活一个 TTL。删缓存即可，不要「更新缓存」。
 - **参数校验用注解，别手写 if**：`spring-boot-starter-validation` 已引入，路径/查询参数直接标 `@PathVariable @Positive`、`@RequestParam @NotNull`；违规抛 `HandlerMethodValidationException`，已被 `GlobalExceptionHandler` 转成 400。新增约束不用再动 handler，但**移除那个 handler 会让校验失败变 500**。
 - **两条校验异常路径都要有 handler**：路径/查询参数违规抛 `HandlerMethodValidationException`，请求体字段违规抛 `MethodArgumentNotValidException`，两者都已转 400；删掉任何一个，对应场景会变成 500。
@@ -110,6 +114,13 @@ com.ssm.agriculturalsystem
 |---|---|---|---|
 | GET | `/api/sensor/list` | — | 返回 `sensor` 全表；成功 `code=200`，`message="操作成功"` |
 | GET | `/api/sensor/house/{houseId}` | `houseId` 正整数（`Long`） | 返回该棚屋数据；**无数据时 HTTP 200 但 `code=404` +「没有找到传感器数据」**；非数字 400「参数类型错误」、`<=0` 400「houseId 必须为正整数」 |
+| GET | `/api/sensor/latest/{houseId}` | `houseId` 正整数 | 时间最新的一条；无数据 `code=404` |
+| GET | `/api/sensor/range` | `houseId`、`from`、`to`、`page`、`size` | 分页 `PageResult{total,page,size,list}`；跨度 >7 天 → HTTP 400 |
+| GET | `/api/sensor/curve` | `houseId`、`from`、`to`、`granularity=HOUR\|DAY` | 聚合点列表；小时跨度>7 天、天跨度>90 天、粒度非法 → HTTP 400 |
+| GET | `/api/sensor/extremes` | `houseId`、`from`、`to` | 极值（不带时间）；空区间 `code=404` |
+| POST | `/api/sensor` | `{houseId,temperature,humidity,time}` | 上报；同 `houseId+time` 覆盖并返回成功；越界/未来时间 → HTTP 400 |
+| POST | `/api/sensor/batch` | 数组（1~500 条） | **单事务全成或全败**；超 500 → HTTP 400 |
+| DELETE | `/api/sensor/{id}` | `id` 正整数 | 物理删除；不存在 `code=404` |
 | GET | `/api/user/list` | — | 用户列表，**无 password 字段**（`@JsonIgnore`） |
 | GET | `/api/user/{id}` | `id` 正整数 | 单个用户；不存在 → `code=404` `USER_NOT_FOUND` |
 | PUT | `/api/user/{id}/nickname` | `{nickname}` | 改昵称；空白/超 50 字 → 400 |
@@ -135,9 +146,9 @@ CREATE TABLE `sensor` (
   `house_id`    bigint       NOT NULL,
   `temperature` decimal(5,2) DEFAULT NULL,
   `humidity`    decimal(5,2) DEFAULT NULL,
-  `time`        datetime     NOT NULL,
+  `time`        datetime(3)  NOT NULL COMMENT '采集时间（毫秒）',
   PRIMARY KEY (`id`),
-  KEY `idx_house_time` (`house_id`, `time`)
+  UNIQUE KEY `uk_house_time` (`house_id`, `time`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
@@ -165,9 +176,11 @@ docker exec -i agri-inventory-mysql mysql -uroot -p123456 greenhouse < sql/conso
 
 ## 测试
 
-三个测试类，都是 `@SpringBootTest`（不是 mock），共 21 个用例，跑之前必须先 `docker compose up -d`：
+四个测试类，都是 `@SpringBootTest`（不是 mock），共 35 个用例，跑之前必须先 `docker compose up -d`：
 
 **`SysUserServiceTest`**（9 个用例）：类上标 `@Transactional`，每个用例结束自动回滚，不会污染 `sql/console_2.sql` 的演示账号。`@BeforeEach` 用 `JdbcTemplate` 插入一个专用账号 `svc_test_user`。覆盖：查询命中/未命中、列表含三个角色、改昵称、改密码（断言落库是 `$2` 前缀哈希且 `matches` 通过）、启停、改角色、id 不存在四个写方法都返回 0、JSON 不含 `password`、`RoleEnum` 白名单。
+
+**`SensorApiTest`**（14 个用例，MockMvc）：上报幂等、未来时间/越界 400、批量全成与整批回滚、超 500 条、分页与跨度上限、latest 按时间、曲线 HOUR/DAY 聚合、极值、删除 200/404、写后缓存 key 被清。
 
 **`SysUserControllerTest`**（10 个用例，`@AutoConfigureMockMvc`）：HTTP 层断言——列表无 password、查不到 `code=404` 但 HTTP 200、`id=0` 400、昵称空白 400、旧密码错/新旧相同/新密码过短、改密成功、启停、非法角色不落库。
 

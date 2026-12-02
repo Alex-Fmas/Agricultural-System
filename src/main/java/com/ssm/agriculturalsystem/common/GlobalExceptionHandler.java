@@ -1,6 +1,7 @@
 package com.ssm.agriculturalsystem.common;
 
 import com.ssm.agriculturalsystem.common.enums.ResultCode;
+import com.ssm.agriculturalsystem.common.exception.BizException;
 import org.springframework.context.MessageSourceResolvable;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -76,6 +77,22 @@ public class GlobalExceptionHandler {
                 ? ResultCode.PARAM_ERROR.getMessage()
                 : fieldError.getDefaultMessage();
         return ResponseEntity.badRequest().body(Result.error(ResultCode.PARAM_ERROR, message));
+    }
+
+    /**
+     * 业务异常：Controller 主动抛出的参数/组合条件校验失败。
+     *
+     * <p>HTTP 状态取枚举 code（400 → HTTP 400）；code 不在 4xx/5xx 范围时回落 400，
+     * 避免出现 200 却在异常通道里的怪异情况。</p>
+     */
+    @ExceptionHandler(BizException.class)
+    public ResponseEntity<Result<Void>> handleBiz(BizException ex) {
+        ResultCode resultCode = ex.getResultCode();
+        HttpStatus status = HttpStatus.resolve(resultCode.getCode());
+        if (status == null || !(status.is4xxClientError() || status.is5xxServerError())) {
+            status = HttpStatus.BAD_REQUEST;
+        }
+        return ResponseEntity.status(status).body(Result.error(resultCode, ex.getMessage()));
     }
 
     /**

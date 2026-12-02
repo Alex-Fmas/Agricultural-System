@@ -38,3 +38,12 @@ app:
     sensor-list-ttl-seconds: 60
     # 按棚屋查询的缓存存活秒数（详情类数据变化慢，可放宽）
     sensor-house-ttl-seconds: 300
+    # 「最近一条」缓存，写操作会立即清理，所以可以短
+    sensor-latest-ttl-seconds: 30
+  query:
+    # 时间段查询最大跨度（天），超过直接 400，防止一次拉全表
+    max-range-days: 7
+    # 曲线按天聚合时的最大跨度（天），比明细查询放宽
+    max-day-range-days: 90
+    # 分页单页最大条数
+    max-page-size: 500
