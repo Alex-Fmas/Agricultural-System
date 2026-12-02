@@ -4,73 +4,173 @@ This file provides guidance to CodeBuddy Code when working with code in this rep
 
 ## 项目现状
 
-设施棚室监测系统（greenhouse monitoring）的 Spring Boot 骨架工程，处于极早期阶段：只有启动类、一个纯静态占位页和两个连接冒烟测试，**尚无 controller / service / mapper / entity**。Maven artifact 名为 `Agricultural-System`，但运行时资源（数据库、容器、Redis key 前缀）统一使用 `greenhouse` 命名。
+设施棚室监测系统（greenhouse monitoring）的后端工程：Spring Boot 4 + MyBatis + MySQL，**已打通「查库 → 出 JSON」的最小闭环**，当前有 2 个业务接口：`GET /api/sensor/list`（全量）与 `GET /api/sensor/house/{houseId}`（按棚屋），另有探活接口 `GET /api/hello/sayHello`。
+
+用户模块（表 `sys_user`）已完成 entity / mapper / service 三层与测试，**controller 尚未编写**。
+
+- 形态：前后端分离，两个独立 git 仓库。前端在 `/Users/fmas/project/project_TypeScript/greenhouse-frontend`，**不在本仓库内**且是**一次性验证用的临时脚手架，已决定整体删除重写** —— 不要为它加功能、修样式或做部署优化。本仓库已不托管任何页面（`static/`、`templates/` 均为空目录）。
+- 命名不一致是历史遗留：Maven artifact 与容器名用 `Agricultural-System` / `agri-inventory-*`，但数据库名、账号、测试断言统一用 `greenhouse`。
+- **文档分两份**：`docs/PROJECT-STRUCTURE.md` 是结构/接口/配置/已知坑（给 AI 与接手者，自包含）；`docs/RUNBOOK.md` 是启动/部署/排错（给人）。改代码时以 STRUCTURE 为准，需要跑起来看 RUNBOOK。
 
 ## 常用命令
 
 ```bash
-# 启动基础设施：MySQL 8.0 (3306) + Redis 7 (6379)
+# 启动基础设施：MySQL 8.0 (3306) + Redis 7 (6379)，后续所有步骤都依赖它
 docker compose up -d
 
-# 运行应用，默认 http://localhost:8080（访问 / 即静态首页）
+# 运行后端，http://localhost:8080（日常用 IDEA 直接 Run 启动类，效果等价）
 ./mvnw spring-boot:run
-
-# 打包
-./mvnw clean package
 
 # 全部测试
 ./mvnw test
 
-# 单个测试类
+# 单个测试类 / 单个方法
 ./mvnw test -Dtest=ConnectionTest
-
-# 单个测试方法
 ./mvnw test -Dtest=ConnectionTest#testMySQLConnection
 
 # 离线编译（依赖已在本地 ~/.m2 时更快）
 ./mvnw -o -B -DskipTests compile
 
+# 打包（当前开发流程不使用，仅备用）
+./mvnw clean package
+
 # 销毁容器并清空数据卷（重建数据库/重新执行初始化 SQL 时必须这样）
 docker compose down -v
+
+# 缓存排查：改了库但接口没变，先删缓存键
+docker exec -i agri-inventory-redis redis-cli TTL greenhouse:sensor:list
+docker exec -i agri-inventory-redis redis-cli DEL greenhouse:sensor:list
 ```
 
+```bash
+# 临时前端（另一个仓库，已决定删除重写）：仅在需要手动验证接口时用
+cd /Users/fmas/project/project_TypeScript/greenhouse-frontend
+npm install && npm run dev   # Vite dev server，5173；不起前端也可直接用 curl 验证
+```
+
+- 验证后端首选 `curl http://localhost:8080/api/sensor/list`，不依赖前端。
 - Maven Wrapper 使用 `only-script` 分发模式，Maven 3.10.0，无需本地安装 Maven。
-- **无** checkstyle / spotless / 格式化插件，也没有配置 lint 流程；构建的成功标准就是 `compile` 与 `test`。
-- 未引入 `spring-boot-devtools`，改代码不会热重载。
+- **无** checkstyle / spotless / 格式化插件；构建的成功标准就是 `compile` 与 `test`。
+- 未引入 `spring-boot-devtools`，改 Java 代码不会热重载，必须重启应用。
 
 ## 架构
 
-单个 Maven 模块，Java 17 + Spring Boot 4.0.9（parent），依赖面很窄：
+单个 Maven 模块，Java 17 + Spring Boot 4.0.9（parent）：
 
 | 能力 | 依赖 | 说明 |
 |---|---|---|
-| Web | `spring-boot-starter-webmvc` | Boot 4 中取代 `spring-boot-starter-web` 的 starter；提供静态资源与 MVC |
-| 持久层 | `mybatis-spring-boot-starter` 4.0.1 + `mysql-connector-j` | 同时带入 `JdbcTemplate`（测试中直接用它查库） |
-| 缓存 | `spring-boot-starter-data-redis` | `StringRedisTemplate` 可直接注入 |
-| 其他 | Lombok（`optional`） | 需 compiler 的 `annotationProcessorPaths` 才能生效，已在 pom 中配置 |
+| Web | `spring-boot-starter-webmvc` | Boot 4 中取代 `spring-boot-starter-web` 的 starter，**不是笔误** |
+| 校验 | `spring-boot-starter-validation` | 参数约束（hibernate-validator）：`@PathVariable @Positive` 等，异常由 `HandlerMethodValidationException` handler 转 400 |
+| 密码 | `spring-security-crypto` | 只取 `BCryptPasswordEncoder`；**不要**换成 `spring-boot-starter-security`，那会启用过滤器链把现有接口全拦成 401 |
+| 持久层 | `mybatis-spring-boot-starter` 4.0.1 + `mysql-connector-j` | 同时带入 `JdbcTemplate`（`ConnectionTest` 直接用它查库） |
+| 缓存 | `spring-boot-starter-data-redis` | `SensorServiceImpl` 用它做 list 与 house 两个旁路缓存；`ConnectionTest` 另做连通性验证 |
+| JSON | `spring-boot-starter-jackson`（传递依赖） | **Boot 4 用 Jackson 3**：`tools.jackson.databind.ObjectMapper`，不是 `com.fasterxml.jackson.databind` |
+| 其他 | Lombok（`optional`） | 需 compiler 的 `annotationProcessorPaths` 才生效，pom 已为 compile 与 test-compile 各配一次 |
 
-关键点：
+包结构（唯一入口 `com.ssm.agriculturalsystem.AgriculturalSystemApplication`，所有新代码必须在其子包下，否则不被组件扫描）：
 
-- **包结构**：唯一入口 `com.ssm.agriculturalsystem.AgriculturalSystemApplication`。所有新代码必须放在该包及其子包下，否则不被组件扫描。
-- **MyBatis 双配置耦合**：`application.yaml` 指定 `mapper-locations: classpath:mapper/**/*.xml`（对应 `src/main/resources/mapper/`，当前目录不存在，需自行创建），并开启 `map-underscore-to-camel-case`。工程**没有** `@MapperScan`，因此新增 Mapper 接口需要加 `@Mapper`，或在启动类补 `@MapperScan("com.ssm.agriculturalsystem.mapper")`——二选一，否则启动时找不到 Mapper Bean。
-- **前端无构建链**：直接由 Spring MVC 提供 `src/main/resources/static/index.html`。当前是单文件静态页（中文文案，主题色 `#246b45`），CSS 内联在 `<style>` 中，无 JS、无接口调用。新增页面同样是「丢进 static 目录即可生效」，没有 npm / 打包步骤。
-- **配置与编排强耦合**：`application.yaml` 中的 `greenhouse` 库名、`greenhouse_user` / `greenhouse_pass`、`localhost:3306`、`localhost:6379` 必须与 `docker-compose.yml` 保持一致，改一处要同步改另一处。
+```
+com.ssm.agriculturalsystem
+├── common/          Result、GlobalExceptionHandler（@RestControllerAdvice 兜底）
+│   ├── config/      PasswordEncoderConfig（BCrypt Bean）
+│   └── enums/       ResultCode（业务码）、RoleEnum（ADMIN/OPERATOR/USER 白名单）
+├── controller/      SensorController、HelloController（暂无 SysUserController）
+├── service/         SensorService / SysUserService → impl/ 两个实现
+├── mapper/          SensorMapper、SysUserMapper（都标了 @Mapper）
+└── entity/          Sensor、SysUser（Lombok @Data）
+```
 
-## 测试与依赖服务的约束
+调用链是严格三层、实体直出、无 DTO 转换：`Controller → Service → ServiceImpl → Mapper → resources/mapper/*.xml → MySQL`。
 
-两个测试类都是 `@SpringBootTest`，**运行前必须先 `docker compose up -d`**，否则上下文加载因数据源/Redis 不可达而失败：
+关键点（改代码前必读）：
 
-- `AgriculturalSystemApplicationTests#contextLoads`：仅验证上下文可启动。
-- `ConnectionTest`：真实集成检查，不是 mock。`testMySQLConnection` 断言 `SELECT DATABASE()` 返回 `greenhouse`；`testRedisConnection` 写入 UUID 键、读回校验后在 `finally` 中删除。
+- **返回一律走静态工厂 + 枚举**：只有 `Result.success(...)` / `Result.error(ResultCode.XXX, ...)` 两种入口，`ok` / `fail` 已删除。`error` 传自定义文案时会保留文案、code 取自枚举（如 `Result.error(ResultCode.MISSING_PARAM, "缺少必要参数 houseId")`）。**禁止 `new Result<>()` 手拼字段，禁止在业务代码里写裸 code 数字**；要新码就去 `common/enums/ResultCode` 加枚举项。
+- **Redis 是缓存，不是数据源**：`SensorServiceImpl` 两个读方法都走 Cache-Aside，共用私有 `getCache(key, typeRef)` / `putCache(key, value, ttl)`。key 与 TTL：`greenhouse:sensor:list`（60s）、`greenhouse:sensor:house:<houseId>`（300s，配置 `app.cache.sensor-house-ttl-seconds`）。缓存读写异常只 `log.warn` 并降级查库，**绝不允许把异常抛给调用方**。规范完整版见 `docs/PROJECT-STRUCTURE.md` §2.9，改缓存前必读，关键几条：key 用 `greenhouse:<模块>:<业务>[:<标识>]`、值存 JSON 必须带 TTL、空列表也要缓存、缓存代码只放 Service 层。
+- **写操作必须清缓存**：将来加「上报/修改/删除」接口，事务提交后调用 `evictListCache()` **和** `evictHouseCache(houseId)`，否则脏数据最长存活一个 TTL。删缓存即可，不要「更新缓存」。
+- **参数校验用注解，别手写 if**：`spring-boot-starter-validation` 已引入，路径/查询参数直接标 `@PathVariable @Positive`、`@RequestParam @NotNull`；违规抛 `HandlerMethodValidationException`，已被 `GlobalExceptionHandler` 转成 400。新增约束不用再动 handler，但**移除那个 handler 会让校验失败变 500**。
+- **校验职责在 Controller，不在 Service（项目贯穿原则）**：判空、长度、角色白名单、旧密码比对、用户是否存在，全部由 Controller 在调用前完成；Service 只按参数执行，用**影响行数**（1 成功 / 0 id 不存在）表达结果，不写 `if (x == null) throw`。`SysUserService` 是范例。
+- **密码只走 BCrypt，且永不序列化**：`SysUser.password` 标了 `@JsonIgnore`，响应里不会有该字段；编码在 `SysUserServiceImpl.changePassword` 内完成（入参是明文），校验用 `passwordEncoder.matches(明文, 哈希)`，**不能字符串比较**（同一明文每次 encode 结果不同）。用户数据**不缓存**。
+- **`Result` 泛型不能省**：控制器方法写 `Result<List<Sensor>>`，不要裸 `Result`（unchecked 警告 + 契约丢失）。
+- **Jackson 3 包名**：序列化代码要 `import tools.jackson.databind.ObjectMapper` / `tools.jackson.core.type.TypeReference`；照旧写 `com.fasterxml.jackson.databind` 会编译失败（只有注解还在 `com.fasterxml.jackson.annotation`）。反序列化泛型用 `new TypeReference<List<Sensor>>(){}`，别用 `List.class`。
+- **MyBatis 双配置耦合**：`application.yaml` 指定 `mapper-locations: classpath:mapper/**/*.xml`，SQL 必须放 `src/main/resources/mapper/`（该目录已存在，内有一个 `SensorMapper.xml`），`namespace` 写 Mapper 全限定名。已开启 `map-underscore-to-camel-case`，所以 `house_id` 自动映射 `houseId`，不需要 `<resultMap>`。
+- **靠 `@Mapper` 而非 `@MapperScan`**：启动类没有任何扫描注解，`SensorMapper` 靠自身 `@Mapper` 注册。**新增 Mapper 漏写 `@Mapper` 会在启动期报 `NoSuchBeanDefinitionException`**（也可在启动类补 `@MapperScan("com.ssm.agriculturalsystem.mapper")`，二选一，别两边都加）。
+- **接口前缀 `/api` + 后端不配 CORS**：控制器是 `@RequestMapping("/api/sensor")`；`@CrossOrigin` 已移除，项目无任何 CORS 配置。**浏览器只能通过同源代理访问**（开发期 Vite `server.proxy['/api']`、生产 Nginx `location /api/`），代理**不要重写掉 `/api`**，因为它是后端路径的一部分。`curl` 直连 8080 不受影响。
+- **实体与 SQL 列严格对应**：`Sensor` 有 `id/houseId/temperature/humidity/time` 五个字段，`SensorMapper.xml` 的 `SELECT` 恰好查这 5 列。MyBatis 自动映射对不上是**静默**的（多查的列被丢弃、缺的属性为 null，都不报错），所以加列/改列必须两边同步。
+- **兜底会吞 404/405**：`GlobalExceptionHandler` 的 `@ExceptionHandler(Exception.class)` 会把未知路径、错误方法都转成 500（实测 `GET /nope`、`POST /api/sensor/list` 均返回 500）。已知待办，补接口时一并加 `NoResourceFoundException` / `HttpRequestMethodNotSupportedException` 的处理，别误以为是路由问题。
+- **配置与编排强耦合**：`application.yaml` 的库名 `greenhouse`、`greenhouse_user` / `greenhouse_pass`、`localhost:3306`、`localhost:6379` 必须与 `docker-compose.yml` 一致，且 `ConnectionTest` 断言了库名，改一处要同步改三处。
 
-由于 `ConnectionTest` 断言了库名，测试只能跑在 compose 提供的实例上；换库或用内存数据库替代都需要同步修改断言。
+## 接口
 
-## 数据库初始化
+纯 `@RestController`，只出 JSON，统一信封 `{code, message, data}`，不渲染页面。类级映射 `@RequestMapping("/api/sensor")`，**所有接口都带 `/api` 前缀**。
 
-`docker-compose.yml` 把 `./sql` 挂到 MySQL 的 `/docker-entrypoint-initdb.d`，但该目录目前为空。**初始化脚本只在数据卷首次创建时执行**：新增 `.sql` 后必须 `docker compose down -v && docker compose up -d`，否则脚本不会被执行。
+| 方法 | 路径 | 输入 | 说明 |
+|---|---|---|---|
+| GET | `/api/sensor/list` | — | 返回 `sensor` 全表；成功 `code=200`，`message="操作成功"` |
+| GET | `/api/sensor/house/{houseId}` | `houseId` 正整数（`Long`） | 返回该棚屋数据；**无数据时 HTTP 200 但 `code=404` +「没有找到传感器数据」**；非数字 400「参数类型错误」、`<=0` 400「houseId 必须为正整数」 |
+
+- **`code` 是业务码写在 body 里，正常路径 HTTP 状态恒为 200**；只有异常路径由 `GlobalExceptionHandler` 用 `ResponseEntity` 让 HTTP 状态码与 `code` 对齐（400 参数类 / 500 兜底）。
+- 该接口的 `data` **可能来自 60 秒缓存**（`/house/{id}` 是 300 秒）：直接改库后立刻请求可能仍返回旧值，属正常，不是 SQL 问题。
+- **成功与否只看 body 的 `code`**，不要只看 HTTP 状态：`/house/{id}` 查不到时 HTTP 仍是 200，但 `code=404`、`message="没有找到传感器数据"`（枚举 `SENSOR_NOT_FOUND`）。前端如果只判 HTTP 状态会把「没数据」当成成功。
+- `ResultCode` 现有项：`SUCCESS(200)`、`PARAM_ERROR` / `MISSING_PARAM` / `PARAM_TYPE_ERROR` / `JSON_FORMAT_ERROR`(400)、`UNAUTHORIZED`(401)、`FORBIDDEN`(403)、`DATA_NOT_FOUND`(404)、`SERVER_ERROR`(500)。其中 401/403/404 目前是**预留**，还没有接口会产生。
+- `Sensor` 字段：`id(Long)`、`houseId(Long)`、`temperature(Double)`、`humidity(Double)`、`time(LocalDateTime)`；`time` 由 Jackson JSR-310 序列化为 `yyyy-MM-ddTHH:mm:ss`。
+- 空表时 `data` 为 `[]` 且 `code` 仍为 200。
+- 登录鉴权（实验任务 4/5）尚未实现，接口全部免鉴权，CORS 是当前唯一的访问控制。
+
+## 数据库
+
+库 `greenhouse`，两张表：`sensor`（传感器）、`sys_user`（系统用户）。
+
+```sql
+CREATE TABLE `sensor` (
+  `id`          bigint       NOT NULL AUTO_INCREMENT,
+  `house_id`    bigint       NOT NULL,
+  `temperature` decimal(5,2) DEFAULT NULL,
+  `humidity`    decimal(5,2) DEFAULT NULL,
+  `time`        datetime     NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_house_time` (`house_id`, `time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+```
+
+**`sql/console_1.sql` 是全部初始化内容的唯一来源**：建表 + 3 条样例数据（house 1 两条、house 2 一条）。`docker-compose.yml` 把 `./sql` 挂到 `/docker-entrypoint-initdb.d`，**脚本只在数据卷首次创建时执行**，因此：
+
+- 全新环境：`docker compose up -d` 即可拿到达标的库，无需手工操作。
+- 改了脚本想生效：`docker compose down -v && docker compose up -d`（⚠️ 清空现有数据）。
+- 已知小瑕疵（非阻塞）：脚本开头带 `show databases` / `use greenhouse` / `show tables` 控制台语句；`CREATE TABLE` 没有 `IF NOT EXISTS`，在已有表的库上重跑会报 1050。若要重复执行，改成 `CREATE TABLE IF NOT EXISTS` + `INSERT ... ON DUPLICATE KEY UPDATE`。
+
+**`sql/console_2.sql`** 建 `sys_user` 并灌入 3 个演示账号（幂等：`CREATE TABLE IF NOT EXISTS` + `ON DUPLICATE KEY UPDATE`）：
+
+| 用户名 | 明文密码 | 角色 |
+|---|---|---|
+| `admin` | `admin123` | `ADMIN` |
+| `operator` | `operator123` | `OPERATOR` |
+| `user` | `user123` | `USER` |
+
+密码列存 BCrypt 哈希（明文仅用于本地开发）。已有数据卷时手工执行：
+
+```bash
+docker exec -i agri-inventory-mysql mysql -uroot -p123456 greenhouse < sql/console_2.sql
+```
+
+手工重建与验证命令见 `docs/PROJECT-STRUCTURE.md` §4.2。
+
+## 测试
+
+两个测试类，都是 `@SpringBootTest`（不是 mock），跑之前必须先 `docker compose up -d`：
+
+**`SysUserServiceTest`**（9 个用例）：类上标 `@Transactional`，每个用例结束自动回滚，不会污染 `sql/console_2.sql` 的演示账号。`@BeforeEach` 用 `JdbcTemplate` 插入一个专用账号 `svc_test_user`。覆盖：查询命中/未命中、列表含三个角色、改昵称、改密码（断言落库是 `$2` 前缀哈希且 `matches` 通过）、启停、改角色、id 不存在四个写方法都返回 0、JSON 不含 `password`、`RoleEnum` 白名单。
+
+**`ConnectionTest`**，真实连接检查：
+
+- `testMySQLConnection`：`SELECT DATABASE()` 断言等于 `"greenhouse"`。
+- `testRedisConnection`：写入 `greenhouse:test:<uuid>`、读回校验、在 `finally` 中删除。
+
+原有的 `AgriculturalSystemApplicationTests`（`contextLoads`）已删除。由于断言了库名，测试只能跑在 compose 提供的实例上；换库或用内存数据库替代都要同步改断言。
 
 ## 其他注意事项
 
-- `HELP.md` 是 Spring Initializr 的模板说明，已被 `.gitignore` 忽略；仓库说明以 `CODEBUDDY.md` 为准。
-- IDEA 工程 SDK 指向 `homebrew-25`，而 pom 中 `java.version=17`；以 pom 为准，若出现编译告警优先检查 toolchain 是否混用。
-- Git 仓库尚无任何提交（`main` 分支为空）。
+- 应用启动本身不强制连库（Hikari 惰性建连），**MySQL 没起时 8080 仍能启动，但首次请求会 500**；测试则会直接失败。
+- `HELP.md` 是 Spring Initializr 的模板说明，已被 `.gitignore` 忽略。
+- IDEA 工程 SDK 指向 `homebrew-25`，而 pom 中 `java.version=17`；**以 pom 为准**。编译告警或 `release version` 异常时优先检查运行配置的 JDK 与 language level。
+- `.idea/`、`target/`、`node_modules/` 均不进版本控制（前端仓库同理）。
+- Git 主分支已有提交历史（初始提交 `9415cd5`），提交时无需再创建空仓库。

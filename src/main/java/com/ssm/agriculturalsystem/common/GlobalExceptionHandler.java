@@ -1,0 +1,72 @@
+package com.ssm.agriculturalsystem.common;
+
+import com.ssm.agriculturalsystem.common.enums.ResultCode;
+import org.springframework.context.MessageSourceResolvable;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.HandlerMethodValidationException;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+
+import java.util.Objects;
+
+/**
+ * 全局异常兜底：把框架层异常统一转成 {@link Result} 信封，避免默认的错误 JSON 结构。
+ */
+@RestControllerAdvice
+public class GlobalExceptionHandler {
+
+    /**
+     * 请求体缺失或非法 JSON。
+     */
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<Result<Void>> handleUnreadable(HttpMessageNotReadableException ex) {
+        return ResponseEntity.badRequest().body(Result.error(ResultCode.JSON_FORMAT_ERROR));
+    }
+
+    /**
+     * 缺少必要的请求参数。
+     */
+    @ExceptionHandler(MissingServletRequestParameterException.class)
+    public ResponseEntity<Result<Void>> handleMissingParam(MissingServletRequestParameterException ex) {
+        return ResponseEntity.badRequest()
+                .body(Result.error(ResultCode.MISSING_PARAM, "缺少必要参数 " + ex.getParameterName()));
+    }
+
+    /**
+     * 参数类型不匹配（如 houseId 传了非数字的形态）。
+     */
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<Result<Void>> handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
+        return ResponseEntity.badRequest()
+                .body(Result.error(ResultCode.PARAM_TYPE_ERROR, "参数类型错误：" + ex.getName()));
+    }
+
+    /**
+     * 方法参数约束校验失败（Spring 6.1+ 内置校验，如 {@code @PathVariable @Positive}）。
+     *
+     * <p>不处理这个异常的话，它会被下面的兜底 {@code Exception} 吞成 500；
+     * 这里取第一条约束消息（如「houseId 必须为正整数」）返回 400。</p>
+     */
+    @ExceptionHandler(HandlerMethodValidationException.class)
+    public ResponseEntity<Result<Void>> handleParamValidation(HandlerMethodValidationException ex) {
+        String message = ex.getAllErrors().stream()
+                .map(MessageSourceResolvable::getDefaultMessage)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElse(ResultCode.PARAM_ERROR.getMessage());
+        return ResponseEntity.badRequest().body(Result.error(ResultCode.PARAM_ERROR, message));
+    }
+
+    /**
+     * 兜底：未预期的异常，返回 500，不向客户端泄露堆栈。
+     */
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<Result<Void>> handleUnexpected(Exception ex) {
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(Result.error(ResultCode.SERVER_ERROR));
+    }
+}

@@ -30,3 +30,11 @@ mybatis:
   mapper-locations: classpath:mapper/**/*.xml
   configuration:
     map-underscore-to-camel-case: true
+
+# 应用级缓存配置（Redis 只做缓存，非数据源；规范见 docs/PROJECT-STRUCTURE.md §2.9）
+app:
+  cache:
+    # 传感器列表缓存存活秒数；<= 0 表示不写缓存（只读不写，可用于临时关闭缓存排查问题）
+    sensor-list-ttl-seconds: 60
+    # 按棚屋查询的缓存存活秒数（详情类数据变化慢，可放宽）
+    sensor-house-ttl-seconds: 300
