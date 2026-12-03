@@ -37,6 +37,9 @@ public interface SysUserService {
      */
     int updateNickname(Long id, String nickname);
 
+    /** 统计某角色下已启用的人数（ADMIN 边界检查用）。 */
+    long countEnabledByRole(String role);
+
     /**
      * 修改密码。
      *

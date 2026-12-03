@@ -6,6 +6,7 @@ import org.springframework.context.MessageSourceResolvable;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
@@ -93,6 +94,18 @@ public class GlobalExceptionHandler {
             status = HttpStatus.BAD_REQUEST;
         }
         return ResponseEntity.status(status).body(Result.error(resultCode, ex.getMessage()));
+    }
+
+    /**
+     * 方法级鉴权失败（{@code @PreAuthorize} 抛出的 {@link AccessDeniedException}）。
+     *
+     * <p>必须显式处理：它发生在 Controller 方法调用处，会被下面的 {@code Exception} 兜底吞成 500，
+     * 而 Security 的 {@code AccessDeniedHandler} 只处理过滤器层的拒绝——两层都要覆盖，
+     * 否则「权限不足」会变成「服务器内部错误」。</p>
+     */
+    @ExceptionHandler(AccessDeniedException.class)
+    public ResponseEntity<Result<Void>> handleAccessDenied(AccessDeniedException ex) {
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Result.error(ResultCode.FORBIDDEN));
     }
 
     /**

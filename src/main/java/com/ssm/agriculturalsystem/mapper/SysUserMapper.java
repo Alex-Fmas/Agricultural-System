@@ -17,6 +17,12 @@ public interface SysUserMapper {
     /** 按主键查，查不到返回 null。 */
     SysUser selectById(Long id);
 
+    /** 按用户名查（登录用），查不到返回 null。 */
+    SysUser selectByUsername(String username);
+
+    /** 统计某角色下「已启用」的人数（用于「至少保留一个启用的管理员」这条边界）。 */
+    long countEnabledByRole(@Param("role") String role);
+
     /** 全量列表，按 id 升序。 */
     List<SysUser> listAll();
 

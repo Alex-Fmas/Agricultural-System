@@ -4,7 +4,9 @@ This file provides guidance to CodeBuddy Code when working with code in this rep
 
 ## 项目现状
 
-设施棚室监测系统（greenhouse monitoring）的后端工程：Spring Boot 4 + MyBatis + MySQL，**已打通「查库 → 出 JSON」的最小闭环**，当前有 15 个业务接口：传感器 9 个（查询 6 + 上报 2 + 删除 1）、用户 6 个，另有探活接口 `GET /api/hello/sayHello`。
+设施棚室监测系统（greenhouse monitoring）的后端工程：Spring Boot 4 + MyBatis + MySQL，**已打通「查库 → 出 JSON」的最小闭环**，当前有 17 个业务接口：传感器 9 个（查询 6 + 上报 2 + 删除 1）、用户 6 个、认证 2 个（`/api/auth/login`、`/api/auth/me`），另有探活 `GET /api/hello/sayHello`。
+
+**鉴权**：JWT（HS256，120 分钟，无 refresh、无登出接口）。除登录与探活外，所有接口都要 `Authorization: Bearer <token>`；读完 §2.11 再动安全相关代码。
 
 用户模块（表 `sys_user`）已完成 entity / mapper / service / controller 四层与测试，共 6 个接口。
 
@@ -48,7 +50,14 @@ cd /Users/fmas/project/project_TypeScript/greenhouse-frontend
 npm install && npm run dev   # Vite dev server，5173；不起前端也可直接用 curl 验证
 ```
 
-- 验证后端首选 `curl http://localhost:8080/api/sensor/list`，不依赖前端。
+- 验证后端首选 curl，不依赖前端；**除登录/探活外都要 token**：
+
+```bash
+TOKEN=$(curl -s -X POST -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"admin123"}' \
+  http://localhost:8080/api/auth/login | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['token'])")
+curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/sensor/list
+```
 - Maven Wrapper 使用 `only-script` 分发模式，Maven 3.10.0，无需本地安装 Maven。
 - **无** checkstyle / spotless / 格式化插件；构建的成功标准就是 `compile` 与 `test`。
 - 未引入 `spring-boot-devtools`，改 Java 代码不会热重载，必须重启应用。
@@ -61,7 +70,9 @@ npm install && npm run dev   # Vite dev server，5173；不起前端也可直接
 |---|---|---|
 | Web | `spring-boot-starter-webmvc` | Boot 4 中取代 `spring-boot-starter-web` 的 starter，**不是笔误** |
 | 校验 | `spring-boot-starter-validation` | 参数约束（hibernate-validator）：`@PathVariable @Positive` 等，异常由 `HandlerMethodValidationException` handler 转 400 |
-| 密码 | `spring-security-crypto` | 只取 `BCryptPasswordEncoder`；**不要**换成 `spring-boot-starter-security`，那会启用过滤器链把现有接口全拦成 401 |
+| 密码 | `spring-security-crypto` | `BCryptPasswordEncoder` |
+| 鉴权 | `spring-boot-starter-security` + `spring-security-oauth2-jose` | 过滤器链 + `@PreAuthorize` + Nimbus JWT；**接口默认需要登录**，新增接口要显式决定放行还是鉴权 |
+| 鉴权测试 | `spring-security-test`（test） | `@WithMockUser` / `authentication(...)` |
 | 持久层 | `mybatis-spring-boot-starter` 4.0.1 + `mysql-connector-j` | 同时带入 `JdbcTemplate`（`ConnectionTest` 直接用它查库） |
 | 缓存 | `spring-boot-starter-data-redis` | `SensorServiceImpl` 用它做 list 与 house 两个旁路缓存；`ConnectionTest` 另做连通性验证 |
 | JSON | `spring-boot-starter-jackson`（传递依赖） | **Boot 4 用 Jackson 3**：`tools.jackson.databind.ObjectMapper`，不是 `com.fasterxml.jackson.databind` |
@@ -73,11 +84,13 @@ npm install && npm run dev   # Vite dev server，5173；不起前端也可直接
 com.ssm.agriculturalsystem
 ├── common/          Result、PageResult、GlobalExceptionHandler
 │   ├── exception/   BizException（Controller 主动抛，HTTP 对齐枚举 code）
+│   ├── security/    SecurityConfig、JwtTokenService、JwtAuthenticationFilter、Authz、JwtProperties、
+│   │                LoginUser、RestAuthenticationEntryPoint(401)、RestAccessDeniedHandler(403)
 │   ├── config/      PasswordEncoderConfig（BCrypt Bean）
 │   └── enums/       ResultCode、RoleEnum（ADMIN/OPERATOR/USER）、Granularity（HOUR/DAY）
-├── controller/      SensorController、SysUserController、HelloController
-├── dto/             用户 4 个 record + SensorReportRequest / CurvePoint / SensorExtremes，@Valid 校验
-├── service/         SensorService / SysUserService → impl/ 两个实现
+├── controller/      SensorController、SysUserController、AuthController、HelloController
+├── dto/             用户 4 个 + 传感器 3 个 + LoginRequest / LoginResponse，@Valid 校验
+├── service/         SensorService / SysUserService / AuthService → impl/ 三个实现
 ├── mapper/          SensorMapper、SysUserMapper（都标了 @Mapper）
 └── entity/          Sensor、SysUser（Lombok @Data）
 ```
@@ -88,6 +101,9 @@ com.ssm.agriculturalsystem
 
 - **返回一律走静态工厂 + 枚举**：只有 `Result.success(...)` / `Result.error(ResultCode.XXX, ...)` 两种入口，`ok` / `fail` 已删除。`error` 传自定义文案时会保留文案、code 取自枚举（如 `Result.error(ResultCode.MISSING_PARAM, "缺少必要参数 houseId")`）。**禁止 `new Result<>()` 手拼字段，禁止在业务代码里写裸 code 数字**；要新码就去 `common/enums/ResultCode` 加枚举项。
 - **Redis 是缓存，不是数据源**：`SensorServiceImpl` 两个读方法都走 Cache-Aside，共用私有 `getCache(key, typeRef)` / `putCache(key, value, ttl)`。key 与 TTL：`greenhouse:sensor:list`（60s）、`greenhouse:sensor:house:<houseId>`（300s，配置 `app.cache.sensor-house-ttl-seconds`）。缓存读写异常只 `log.warn` 并降级查库，**绝不允许把异常抛给调用方**。规范完整版见 `docs/PROJECT-STRUCTURE.md` §2.9，改缓存前必读，关键几条：key 用 `greenhouse:<模块>:<业务>[:<标识>]`、值存 JSON 必须带 TTL、空列表也要缓存、缓存代码只放 Service 层。
+- **JWT 鉴权（改接口前必读）**：认证信息在 `Authorization: Bearer <token>`；`JwtAuthenticationFilter` 解析后放 `LoginUser(id,username,role)` 作为 principal。**新接口默认需要登录**（`anyRequest().authenticated()`），要放行必须显式加进 `SecurityConfig`。方法级权限用 `@PreAuthorize("hasRole('ADMIN')")` 或 `@authz.isSelf(#id)`。
+- **403 有两条路径**：过滤器层由 `RestAccessDeniedHandler` 处理；`@PreAuthorize` 抛的 `AccessDeniedException` 由 `GlobalExceptionHandler` 处理。**少任何一个，权限不足都会变成 500**。
+- **密钥不进仓库**：`app.jwt.secret` 用 `${JWT_SECRET:...}`，生产必须用环境变量；换密钥 = 所有 token 立即失效。
 - **上报幂等靠唯一键**：`sensor` 有 `UNIQUE KEY uk_house_time (house_id, time)`，`time` 是 `DATETIME(3)`（毫秒）。上报走 `INSERT ... ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id), ...`，重复上报覆盖旧值并返回成功，同一时间点只有一行。**改这个语义要先想清楚下游聚合**。
 - **写操作必须清缓存**：`SensorServiceImpl.evictAfterWrite(houseIds)` 统一清 `sensor:list` + 每个受影响棚屋的 `house:<id>` 与 `house:<id>:latest`；单条传 1 个 houseId，批量传去重集合，删除要**先查 houseId 再删**。range/curve/extremes 不缓存（参数组合无限）。
 - **HTTP 400 与 body code 的分工**：请求写错了（越界、跨度超限、时间在未来、粒度非法）→ 抛 `BizException`，HTTP 变 400；「查不到数据」是正常业务结果 → 200 + `code=404`。不要把所有失败都做成 200，也不要给 404 改成 HTTP 404（前端与测试都按 code 判）。
@@ -112,6 +128,8 @@ com.ssm.agriculturalsystem
 
 | 方法 | 路径 | 输入 | 说明 |
 |---|---|---|---|
+| POST | `/api/auth/login` | `{username,password}` | 返回 `{token, tokenType, expiresInSeconds, user}`；失败统一 401「用户名或密码错误」 |
+| GET | `/api/auth/me` | — | 当前登录用户 |
 | GET | `/api/sensor/list` | — | 返回 `sensor` 全表；成功 `code=200`，`message="操作成功"` |
 | GET | `/api/sensor/house/{houseId}` | `houseId` 正整数（`Long`） | 返回该棚屋数据；**无数据时 HTTP 200 但 `code=404` +「没有找到传感器数据」**；非数字 400「参数类型错误」、`<=0` 400「houseId 必须为正整数」 |
 | GET | `/api/sensor/latest/{houseId}` | `houseId` 正整数 | 时间最新的一条；无数据 `code=404` |
@@ -128,6 +146,7 @@ com.ssm.agriculturalsystem
 | PUT | `/api/user/{id}/enabled` | `{enabled}` | 停用/启用；缺字段 → 400 |
 | PUT | `/api/user/{id}/role` | `{role}` | 角色需为 `RoleEnum` 白名单，否则 `code=400` `ROLE_INVALID` |
 
+- **401/403 也是统一信封**：未登录 `{"code":401,"message":"用户未登录"}`，无权限 `{"code":403,"message":"没有权限"}`；不会出现 Spring 默认的空 body 或 HTML。
 - **`code` 是业务码写在 body 里，正常路径 HTTP 状态恒为 200**；只有异常路径由 `GlobalExceptionHandler` 用 `ResponseEntity` 让 HTTP 状态码与 `code` 对齐（400 参数类 / 500 兜底）。
 - 该接口的 `data` **可能来自 60 秒缓存**（`/house/{id}` 是 300 秒）：直接改库后立刻请求可能仍返回旧值，属正常，不是 SQL 问题。
 - **成功与否只看 body 的 `code`**，不要只看 HTTP 状态：`/house/{id}` 查不到时 HTTP 仍是 200，但 `code=404`、`message="没有找到传感器数据"`（枚举 `SENSOR_NOT_FOUND`）。前端如果只判 HTTP 状态会把「没数据」当成成功。
@@ -176,9 +195,11 @@ docker exec -i agri-inventory-mysql mysql -uroot -p123456 greenhouse < sql/conso
 
 ## 测试
 
-四个测试类，都是 `@SpringBootTest`（不是 mock），共 35 个用例，跑之前必须先 `docker compose up -d`：
+五个测试类，都是 `@SpringBootTest`（不是 mock），共 52 个用例，跑之前必须先 `docker compose up -d`：
 
 **`SysUserServiceTest`**（9 个用例）：类上标 `@Transactional`，每个用例结束自动回滚，不会污染 `sql/console_2.sql` 的演示账号。`@BeforeEach` 用 `JdbcTemplate` 插入一个专用账号 `svc_test_user`。覆盖：查询命中/未命中、列表含三个角色、改昵称、改密码（断言落库是 `$2` 前缀哈希且 `matches` 通过）、启停、改角色、id 不存在四个写方法都返回 0、JSON 不含 `password`、`RoleEnum` 白名单。
+
+**`AuthApiTest`**（13 个用例）：登录成功/密码错/不存在/停用（后三者提示一致）、无 token 401、带 token 200、篡改 token 401、USER 看用户管理 403、USER 上报 403、OPERATOR 上报 200、`/auth/me`、探活匿名、登出无接口旧 token 仍有效。
 
 **`SensorApiTest`**（14 个用例，MockMvc）：上报幂等、未来时间/越界 400、批量全成与整批回滚、超 500 条、分页与跨度上限、latest 按时间、曲线 HOUR/DAY 聚合、极值、删除 200/404、写后缓存 key 被清。
 

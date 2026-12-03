@@ -5,6 +5,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.webmvc.test.autoconfigure.MockMvcBuilderCustomizer;
+import org.springframework.context.annotation.Bean;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
@@ -54,6 +57,16 @@ class SensorApiTest {
 
     @Autowired
     StringRedisTemplate redisTemplate;
+
+    /** 统一给所有 MockMvc 请求加上 ADMIN 身份（传感器接口不区分具体用户，只要能写即可）。 */
+    @TestConfiguration(proxyBeanMethods = false)
+    static class AuthDefaults {
+        @Bean
+        MockMvcBuilderCustomizer adminByDefault() {
+            return builder -> builder.defaultRequest(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/")
+                    .with(TestAuth.admin()));
+        }
+    }
 
     @BeforeEach
     void clearCache() {

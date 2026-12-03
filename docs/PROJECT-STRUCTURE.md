@@ -20,7 +20,8 @@
 | 后端 | Java 17 + Spring Boot 4.0.9 + MyBatis 4.0.1 + MySQL 8 + Redis 7，Maven 单模块 |
 | 前端 | ⚠️ **临时测试脚手架**（React 19 + Vite 8，单文件 `App.tsx`），已定稿删除重写，不作为正式构成 |
 | 已实现功能 | 查询 `sensor` 全量、按 `house_id` 查询，以 JSON 返回；临时页面可点「查询」展示全量 |
-| 接口数量 | 15 个：传感器 9 个（查询 6 + 上报 2 + 删除 1）、用户 6 个，另有探活 `/api/hello/sayHello` |
+| 接口数量 | 17 个：传感器 9、用户 6、认证 2（`/api/auth/login`、`/api/auth/me`），另有探活 `/api/hello/sayHello` |
+| 鉴权 | JWT（HS256）无状态；除登录与探活外全部需要 `Authorization: Bearer <token>`；有效期 120 分钟，无 refresh、无登出接口，详见 §2.11 |
 | 页面数量 | 1 个临时页：`/`（Vite dev 5173），随旧前端一起废弃 |
 | 端口 | 3306 MySQL、6379 Redis、8080 后端、（临时）5173 前端 dev |
 | 缓存 | Redis 旁路缓存（Cache-Aside）：`greenhouse:sensor:list`（60s）、`greenhouse:sensor:house:<id>`（300s），规范见 §2.9 |
@@ -72,6 +73,15 @@ Agricultural-System/
     │   │   │   ├── GlobalExceptionHandler.java      # 全局异常兜底（参数校验/BizException → 400）
     │   │   │   ├── exception/
     │   │   │   │   └── BizException.java            # 参数类校验失败主动抛，HTTP 对齐枚举 code
+    │   │   │   ├── security/
+    │   │   │   │   ├── SecurityConfig.java          # 过滤器链 + 方法级鉴权 + 授权矩阵
+    │   │   │   │   ├── JwtProperties.java           # app.jwt.secret / expire-minutes / issuer
+    │   │   │   │   ├── JwtTokenService.java         # 签发与校验（唯一碰密钥的地方）
+    │   │   │   │   ├── JwtAuthenticationFilter.java # 解析 Bearer，塞 SecurityContext
+    │   │   │   │   ├── LoginUser.java               # principal（id / username / role）
+    │   │   │   │   ├── Authz.java                   # @PreAuthorize 用的 @authz.isSelf(...)
+    │   │   │   │   ├── RestAuthenticationEntryPoint.java  # 401 → Result 信封
+    │   │   │   │   └── RestAccessDeniedHandler.java       # 403 → Result 信封
     │   │   │   ├── config/
     │   │   │   │   └── PasswordEncoderConfig.java   # BCryptPasswordEncoder Bean（只引 crypto，不引 security starter）
     │   │   │   └── enums/
@@ -80,7 +90,8 @@ Agricultural-System/
     │   │   │       └── Granularity.java             # 曲线粒度 HOUR / DAY
     │   │   ├── controller/
     │   │   │   ├── SensorController.java            # 传感器 9 个接口：查询 6 + 上报 2 + 删除 1
-    │   │   │   ├── SysUserController.java           # 用户接口：/api/user/**（全部输入校验都在这一层）
+    │   │   │   ├── SysUserController.java           # 用户接口：/api/user/**（校验 + 权限都在这一层）
+    │   │   │   ├── AuthController.java              # 认证接口：/api/auth/login、/api/auth/me
     │   │   │   └── HelloController.java             # 探活接口：/api/hello/sayHello（返回纯字符串）
     │   │   ├── dto/
     │   │   │   ├── UpdateNicknameRequest.java       # record + @NotBlank/@Size
@@ -88,14 +99,18 @@ Agricultural-System/
     │   │   │   ├── UpdateEnabledRequest.java        # record：Boolean enabled（@NotNull）
     │   │   │   ├── UpdateRoleRequest.java           # record：role（非空，白名单由 Controller 判）
     │   │   │   ├── SensorReportRequest.java         # record：上报体（houseId/温/湿/time，带范围约束）
+    │   │   │   ├── LoginRequest.java                # record：username / password
+    │   │   │   ├── LoginResponse.java               # record：token + tokenType + expiresIn + user
     │   │   │   ├── CurvePoint.java                  # record：曲线点（bucket + count + 均值/极值）
     │   │   │   └── SensorExtremes.java              # record：极值（无时间字段，isEmpty 不序列化）
     │   │   ├── service/
     │   │   │   ├── SensorService.java               # 接口：查询 6 + 上报 2 + 删除 + 清缓存
     │   │   │   ├── SysUserService.java              # 接口：用户查询 / 改昵称 / 改密码 / 启停 / 改角色
+    │   │   │   ├── AuthService.java                 # 接口：登录（三种失败统一返回 null）
     │   │   │   └── impl/
     │   │   │       ├── SensorServiceImpl.java       # 实现：Cache-Aside（Redis → MySQL）
-    │   │   │       └── SysUserServiceImpl.java      # 实现：无缓存，密码 BCrypt 编码后落库
+    │   │   │       ├── SysUserServiceImpl.java      # 实现：无缓存，密码 BCrypt 编码后落库
+    │   │   │       └── AuthServiceImpl.java         # 实现：查用户 → 比对 BCrypt → 签发 JWT
     │   │   ├── mapper/
     │   │   │   ├── SensorMapper.java                # MyBatis 接口（带 @Mapper）
     │   │   │   └── SysUserMapper.java               # 用户表 Mapper（写方法返回影响行数）
@@ -110,8 +125,10 @@ Agricultural-System/
     │       └── templates/                           # 空目录（无模板引擎依赖，未使用）
     └── test/java/com/ssm/agriculturalsystem/
         ├── ConnectionTest.java                      # 真实连接 MySQL / Redis
+        ├── AuthApiTest.java                         # 登录与 JWT 13 个用例（401/403/篡改 token）
         ├── SensorApiTest.java                       # 传感器接口 14 个用例（幂等/事务/缓存）
-        ├── SysUserControllerTest.java               # 用户接口 10 个用例（MockMvc）
+        ├── TestAuth.java                            # 测试用认证构造器（principal 带 id）
+        ├── SysUserControllerTest.java               # 用户接口 14 个用例（含鉴权边界）
         └── SysUserServiceTest.java                  # 用户服务 9 个用例（@Transactional 回滚）
 ```
 
@@ -159,7 +176,10 @@ greenhouse-frontend/
 | `spring-boot-starter-parent` | 4.0.9 | parent，统一版本管理 |
 | `spring-boot-starter-webmvc` | 继承 | Web/MVC（Boot 4 中取代 `spring-boot-starter-web`，**不是笔误**） |
 | `spring-boot-starter-validation` | 继承 | 参数校验（hibernate-validator）：`@PathVariable @Positive`、将来的 `@RequestBody @NotNull` |
-| `spring-security-crypto` | 继承 | 只用 `BCryptPasswordEncoder`，**不引** `spring-boot-starter-security`（否则会启用整套过滤器链） |
+| `spring-security-crypto` | 继承 | `BCryptPasswordEncoder`（最早只引它，现在 Security 已正式引入） |
+| `spring-boot-starter-security` | 继承 | 过滤器链 + 方法级鉴权（`@PreAuthorize`）；引入后**所有接口默认需要登录** |
+| `spring-security-oauth2-jose` | 继承 | JWT 签发/校验（Nimbus），不额外引第三方 |
+| `spring-security-test` | 继承 | test：`@WithMockUser` / `authentication(...)` 模拟登录 |
 | `spring-boot-starter-data-redis` | 继承 | Redis 客户端；`StringRedisTemplate` 已用于全量与按棚屋查询的旁路缓存（§2.9） |
 | `mybatis-spring-boot-starter` | 4.0.1 | 持久层，同时附带 `JdbcTemplate` |
 | `mysql-connector-j` | 继承 | MySQL 驱动（runtime 作用域） |
@@ -287,6 +307,15 @@ POST   http://localhost:8080/api/sensor/batch    [{...},{...}]
 - 旧密码比对、新旧密码是否相同、角色白名单、用户是否存在**全部在 `SysUserController` 判断**，Service 不重复校验（见 §2.10）。
 - 成功/失败都按 body 的 `code` 判断；只有参数/校验类异常才让 HTTP 状态变 400。
 
+**认证接口（`/api/auth`，2 个）**
+
+| 方法 | 路径 | 请求体 | 成功 | 失败 |
+|---|---|---|---|---|
+| POST | `/api/auth/login` | `{username,password}` | `{token, tokenType:"Bearer", expiresInSeconds:7200, user}` | 401「用户名或密码错误」（三种失败统一提示）；参数为空 → 400 |
+| GET | `/api/auth/me` | — | 当前登录用户 | 未登录 401 |
+
+**除这两个接口与探活外，所有接口都必须带 `Authorization: Bearer <token>`**，否则 401；角色不够 403。鉴权细节见 §2.11。
+
 **探活接口** `GET /api/hello/sayHello`（`HelloController`）：直接返回字符串 `[棚屋系统启动]`，**不走 `Result` 信封**。它是快速确认服务是否起来的临时端点，若将来要纳入正式接口，需改成 `Result.success("...")` 以保持契约一致。
 
 **响应信封** `common/Result<T>`（Lombok `@Data`，三字段 `code` / `message` / `data`）：
@@ -374,9 +403,11 @@ POST   http://localhost:8080/api/sensor/batch    [{...},{...}]
 | `HandlerMethodValidationException` | 400 | `PARAM_ERROR` | 取第一条约束消息，如「houseId 必须为正整数」 |
 | `MethodArgumentNotValidException` | 400 | `PARAM_ERROR` | 取请求体首个字段错误，如「新密码长度需为 6~32 个字符」 |
 | `BizException`（Controller 主动抛） | 取枚举 code（4xx/5xx） | 同枚举 | 自定义提示，如「查询跨度不能超过 7 天」 |
+| `AccessDeniedException`（`@PreAuthorize`） | 403 | `FORBIDDEN` | 没有权限 |
 | `Exception`（兜底） | 500 | `SERVER_ERROR` | 服务器内部错误（不泄露堆栈） |
 
 - `HandlerMethodValidationException` 是 **Spring 6.1+ 内置方法校验**抛出的异常（`@PathVariable @Positive` 这类）。**不注册这个 handler，它会被兜底吞成 500**——这就是加参数校验时必须同时加 handler 的原因。
+- ⚠️ **403 有两条路径，必须都覆盖**：过滤器层的拒绝由 `RestAccessDeniedHandler` 处理；方法级 `@PreAuthorize` 的拒绝是在 Controller 调用时抛 `AccessDeniedException`，会被 `@ControllerAdvice` 先接住，所以这里也要有对应的 `@ExceptionHandler`。少写后者，权限不足就会变成 500。
 - `BizException` 是「请求写错了」的主动通道：跨度超限、时间在未来、粒度非法等**组合/相对时间校验**都抛它，HTTP 状态对齐枚举 code（400）。而「查不到数据」不抛异常，直接返回 200 + `code=404`，两者边界见 §2.4。
 - `MethodArgumentNotValidException` 管**请求体字段约束**（`@RequestBody @Valid` + record 上的 `@NotBlank/@Size/@NotNull`），与上一条是两条独立路径，两条都要注册，缺一个就会被兜底成 500。
 - 前两类与 `MISSING_PARAM` 主要给以后的 POST / 带查询参数接口准备；当前 `/house/{houseId}` 会用到 `PARAM_TYPE_ERROR` 与 `PARAM_ERROR`。
@@ -433,7 +464,7 @@ ALTER TABLE sensor DROP INDEX idx_house_time;   -- 若老表存在这个冗余�
 
 ### 2.8 测试
 
-四个测试类，都是 `@SpringBootTest`，**真实集成检查，不是 mock**，共 35 个用例。
+五个测试类，都是 `@SpringBootTest`，**真实集成检查，不是 mock**，共 52 个用例。
 
 **`ConnectionTest`**（2 个用例）：
 
@@ -442,9 +473,11 @@ ALTER TABLE sensor DROP INDEX idx_house_time;   -- 若老表存在这个冗余�
 
 **`SysUserServiceTest`**（9 个用例）：覆盖查询命中/未命中、列表含三个角色且按 id 升序、改昵称、改密码（断言落库是 `$2` 前缀哈希、`matches` 通过、旧密码失效）、启停、改角色、id 不存在时四个写方法都返回 0、JSON 不含 `password`、`RoleEnum` 白名单。
 
+**`AuthApiTest`**（13 个用例）：登录成功（token / expiresIn / 无 password）、密码错与用户不存在提示一致、账号停用同样 401、参数为空 400、无 token 401、带 token 200、篡改 token 401、普通用户访问用户管理 403、普通用户上报 403、OPERATOR 上报 200、`/auth/me`、探活匿名可访问、登出无接口（旧 token 仍有效）。
+
 **`SensorApiTest`**（14 个用例，MockMvc）：覆盖上报幂等（同 house+time 两次 → 1 行且值被覆盖）、未来时间 400、温湿度越界 400、批量 3 条全部落库、批量任一条非法整批回滚、超 500 条 400、时间段分页与跨度超限、latest 按 time、曲线 HOUR/DAY 聚合值、极值不带时间字段、删除两次的 200/404、写后缓存 key 被清除。
 
-**`SysUserControllerTest`**（10 个用例）：`@AutoConfigureMockMvc`，断言 HTTP 层行为——列表不含 `password`、查不到返回 `code=404` 但 HTTP 200、`id=0` 返回 400、昵称空白 400、旧密码错 / 新旧相同 / 新密码过短、改密成功后 `matches` 生效且旧密码失效、启停、非法角色不落库。同样 `@Transactional` 回滚。类上标了 `@Transactional`，**每个用例执行完自动回滚**，不会污染 `sql/console_2.sql` 的演示账号；`@BeforeEach` 用 `JdbcTemplate` 插入专用账号 `svc_test_user`。
+**`SysUserControllerTest`**（14 个用例）：`@AutoConfigureMockMvc`，断言 HTTP 层行为——列表不含 `password`、查不到返回 `code=404` 但 HTTP 200、`id=0` 返回 400、昵称空白 400、旧密码错 / 新旧相同 / 新密码过短、改密成功后 `matches` 生效且旧密码失效、启停、非法角色不落库；另有鉴权用例：普通用户看列表 403、改别人昵称 403、管理员重置他人密码不需要旧密码、本人改密必须带旧密码、不能停用自己、不能改自己角色、最后一个启用的管理员不能被停用。同样 `@Transactional` 回滚。类上标了 `@Transactional`，**每个用例执行完自动回滚**，不会污染 `sql/console_2.sql` 的演示账号；`@BeforeEach` 用 `JdbcTemplate` 插入专用账号 `svc_test_user`。
 
 含义：**跑 `./mvnw test` 之前必须先起 compose**，否则上下文加载失败。原 `AgriculturalSystemApplicationTests`（`contextLoads`）已被删除。
 
@@ -568,7 +601,7 @@ create_time DATETIME DEFAULT CURRENT_TIMESTAMP
 
 **密码**：`BCryptPasswordEncoder`（`common/config/PasswordEncoderConfig` 提供 Bean）。
 
-- 只引 `spring-security-crypto`，**没有**引 `spring-boot-starter-security`，否则会启用 Security 过滤器链、把现有接口全部拦成 401。
+- 已引入 `spring-boot-starter-security`（见 §2.11），接口默认需要登录；`BCryptPasswordEncoder` 仍是唯一密码编码器。
 - 编码在 Service（存储格式问题）；校验在 Controller：`passwordEncoder.matches(明文, user.getPassword())`。
 - 同一明文每次 `encode` 结果都不同（自带 salt），只能 `matches`，不能字符串比较。
 
@@ -588,7 +621,112 @@ create_time DATETIME DEFAULT CURRENT_TIMESTAMP
 
 **测试**：
 - `SysUserServiceTest`（9 个用例）——持久层语义：查询命中/未命中、列表与角色、四个写方法、`id` 不存在返回 0、JSON 不含 password、`RoleEnum` 白名单。
-- `SysUserControllerTest`（10 个用例，`@SpringBootTest` + `@AutoConfigureMockMvc`）——HTTP 层语义：列表不含 password、404 业务码、`id<=0` 400、昵称空白 400、旧密码错 / 新旧相同 / 新密码过短、改密成功、启停、非法角色不落库。
+- `SysUserControllerTest`（14 个用例，`@SpringBootTest` + `@AutoConfigureMockMvc`）——HTTP 层语义与鉴权边界：列表不含 password、404 业务码、`id<=0` 400、昵称空白 400、旧密码错 / 新旧相同 / 新密码过短、改密成功、启停、非法角色不落库。
+
+### 2.11 登录与 JWT 鉴权
+
+**方案**：Spring Security 过滤器链 + HS256 JWT，无状态（不存 Session、不查 token 表）。登录一次拿一个 2 小时的 token，之后每个请求带 `Authorization: Bearer <token>`。
+
+#### 2.11.1 流程
+
+```
+POST /api/auth/login
+   → AuthService：selectByUsername → BCrypt matches → 检查 enabled
+   → 任一失败都返回 null（Controller 统一 401「用户名或密码错误」，防账号枚举）
+   → 成功：JwtTokenService 签发 token，返回 {token, tokenType, expiresInSeconds, user}
+
+后续请求
+   → JwtAuthenticationFilter 解析 Bearer → 验签 + 校验 exp/iss
+   → 构造 LoginUser(id, username, role) 放入 SecurityContext，authorities = ROLE_<role>
+   → SecurityFilterChain 做路径级判断 → @PreAuthorize 做方法级判断 → Controller
+```
+
+token 里的 claims：
+
+| claim | 值 | 用途 |
+|---|---|---|
+| `sub` | 用户 id | 「本人或管理员」判断 |
+| `username` | 登录名 | 日志、`/auth/me` |
+| `role` | `ADMIN` / `OPERATOR` / `USER` | 转成 `ROLE_xxx` 权限 |
+| `iss` | `agricultural-system` | 解析时校验，防止别家 token 混入 |
+| `iat` / `exp` | 签发 / 过期时间 | 有效期 120 分钟（`app.jwt.expire-minutes`） |
+
+#### 2.11.2 授权矩阵
+
+| 接口 | 规则 |
+|---|---|
+| `POST /api/auth/login`、`GET /api/hello/**`、`OPTIONS /**` | 匿名放行 |
+| `GET /api/sensor/**` | 已登录即可 |
+| `POST/PUT/DELETE /api/sensor/**` | `ADMIN` 或 `OPERATOR`（写数据是生产操作） |
+| `GET /api/user/list`、`GET /api/user/{id}` | 仅 `ADMIN` |
+| `PUT /api/user/{id}/nickname`、`/password` | 本人或 `ADMIN` |
+| `PUT /api/user/{id}/enabled`、`/role` | 仅 `ADMIN`，且受下面的边界约束 |
+| `/api/auth/me` | 已登录 |
+
+写接口的角色规则在 `SecurityConfig` 的 `requestMatchers` 里，细粒度规则用 `@PreAuthorize("@authz.isSelf(#id) or hasRole('ADMIN')")`。
+
+#### 2.11.3 改密码的两条分支
+
+`oldPassword` 在 DTO 里**不是必填**（`@Size` 而已），是否必填由 Controller 按「是否本人」决定：
+
+| 场景 | 旧密码 | 说明 |
+|---|---|---|
+| 本人改自己（含 ADMIN 改自己） | **必填**且必须匹配，新旧不能相同 | 否则 token 泄露即等于可改密 |
+| ADMIN 改他人 | 可选/忽略 | 管理员重置场景 |
+
+Service 只有一个 `changePassword(id, newPassword)`（编码 + 落库），**不新增 `resetPassword`**——两种场景的差别只是 Controller 做的校验不同，业务动作完全一样。
+
+#### 2.11.4 三条边界（防止把自己锁死）
+
+1. 不能停用当前登录账号；
+2. 不能修改自己的角色；
+3. 系统至少保留一个启用的 `ADMIN`（`countEnabledByRole('ADMIN') <= 1` 时拒绝停用/降级该管理员）。
+
+违反时抛 `BizException(ResultCode.FORBIDDEN, ...)` → HTTP 403。第 3 条也覆盖「token 里还是 ADMIN、库里已被降级」这种旧 token 场景。
+
+#### 2.11.5 401 / 403 的两条路径（易错点）
+
+| 场景 | 谁处理 | 说明 |
+|---|---|---|
+| 未带 token / token 无效、过期 | `RestAuthenticationEntryPoint` | 过滤器层，`@ControllerAdvice` 抓不到，必须自定义 |
+| 路径级拒绝（如普通用户 POST 传感器） | `RestAccessDeniedHandler` | 过滤器层 |
+| 方法级拒绝（`@PreAuthorize`） | `GlobalExceptionHandler` 的 `AccessDeniedException` 分支 | **在 Controller 调用处抛出，会被 advice 先接住**；不写这条就会变成 500 |
+
+两种响应都是统一信封：`{"code":401,"message":"用户未登录"}` / `{"code":403,"message":"没有权限"}`。
+
+#### 2.11.6 已知局限（无状态 JWT 的代价）
+
+- **没有登出接口**：客户端丢弃 token 即可，但服务端仍认为它有效，直到过期（最长 2 小时）。要做强制下线需引入 Redis 黑名单（按 `jti`），当前未做。
+- **角色/启用状态变更延迟生效**：token 里带着 role，改角色或被停用后，旧 token 在过期前仍按旧角色工作。
+- **token 无法续期**：没有 refresh token，2 小时后必须重新登录。
+- **必须 HTTPS 部署**：JWT 在 header 里明文传输，HTTP 下等同于把密码交出去。
+
+#### 2.11.7 配置与密钥
+
+```yaml
+app:
+  jwt:
+    secret: ${JWT_SECRET:dev-only-secret-please-change-32bytes-min}  # UTF-8 ≥32 字节
+    expire-minutes: 120
+    issuer: agricultural-system
+```
+
+- 生产用环境变量 `JWT_SECRET` 覆盖；**不要提交真实密钥**，secret 进 git 等于没有鉴权。
+- 启动时校验密钥长度（不足 32 字节直接启动失败），避免用弱密钥跑起来。
+- 更换密钥会让所有已签发 token 立即失效——这其实是最简单的「全员强制重新登录」手段。
+
+#### 2.11.8 调用示例
+
+```bash
+# 1. 登录拿 token
+TOKEN=$(curl -s -X POST -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"admin123"}' \
+  http://localhost:8080/api/auth/login | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['token'])")
+
+# 2. 带 token 调用
+curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/sensor/list
+curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/auth/me
+```
 
 ## 3. 前端结构与实现细节（⚠️ 临时测试件，已决定删除重写）
 
@@ -677,6 +815,9 @@ function App() {
 | 用户接口路径 | `/api/user/list`、`/api/user/{id}`、`/api/user/{id}/nickname|password|enabled|role` | `SysUserController` |
 | 传感器写接口 | `POST /api/sensor`、`POST /api/sensor/batch`、`DELETE /api/sensor/{id}` | `SensorController` |
 | 查询上限 | 明细/小时曲线 7 天、天曲线 90 天、单页 500、单批 500 | `application.yaml` + `SensorController.MAX_BATCH_SIZE` |
+| JWT 密钥/有效期/issuer | `JWT_SECRET`（≥32 字节）/ 120 分钟 / `agricultural-system` | `application.yaml` 的 `app.jwt` |
+| token 请求头 | `Authorization: Bearer <token>` | `JwtAuthenticationFilter` |
+| 认证接口 | `POST /api/auth/login`、`GET /api/auth/me` | `AuthController` |
 | 初始化脚本 | `sql/console_1.sql`（sensor）、`sql/console_2.sql`（sys_user） | 挂载为 `/docker-entrypoint-initdb.d`，按文件名字典序执行 |
 | 演示账号 | `admin/admin123`（ADMIN）、`operator/operator123`（OPERATOR）、`user/user123`（USER） | `sql/console_2.sql`，仅本地开发 |
 | 密码编码 | BCrypt，强度 10（哈希前缀 `$2a$10$`） | `common/config/PasswordEncoderConfig` |
@@ -798,14 +939,14 @@ docker exec -i agri-inventory-mysql mysql --default-character-set=utf8mb4 -uroot
   2. 分工收敛，避免两份文档各写一套：`docs/PROJECT-STRUCTURE.md` 承担「完整结构 + 启动流程 + 排错」（人读、可自包含）；`CODEBUDDY.md` 只保留「命令 + 硬约束 + 易踩坑」，细节一律引用前者。两份都写全，必然一先一后地过期。
   3. 若想更省心，可把「接口清单」这类易变信息从文档里抽出来，靠代码注解（如 `springdoc-openapi`）自动生成——但对当前规模属于过度设计，暂不建议。
 
-#### ⑤ 无鉴权
+#### ⑤ 鉴权（已实现 JWT，剩三个增强项）
 
-- **现状**：所有接口匿名可访问，`@CrossOrigin` 是唯一访问控制。实验任务 4/5 的登录尚未实现。
-- **触发**：一旦暴露到局域网/公网，任何人可直接读全量传感器数据；后续加上写接口后风险更高。
-- **建议**：分两步走，别一次性上全套。
-  1. **第一步（最小闭环）**：引入 `spring-boot-starter-security`，配内存用户 + 表单/HTTP Basic 先验证链路；或直接做 `POST /auth/login` 发 JWT，加一个 `OncePerRequestFilter` 校验。
-  2. **第二步（收紧）**：`SecurityFilterChain` 里放行 `/auth/**`，其余 `authenticated()`；**并且把 CORS 从 `@CrossOrigin` 迁到 Security 的 `cors(Customizer.withDefaults())` + `CorsConfigurationSource`** —— 否则 OPTIONS 预检请求会被 Security 先拦成 401，表现为「浏览器报 CORS 错误、后端看不出问题」，这是加 Security 后最常见的坑。
-  3. 顺带：登录态若用 Redis 存 token（项目已有 Redis 依赖但业务未用），正好把闲置依赖用起来，别为鉴权再引新技术栈。
+- **现状**：已实现 `POST /api/auth/login` + JWT 过滤器 + 路径级/方法级授权，详见 §2.11。接口除登录与探活外全部需要 Bearer token。
+- **尚未做（按需再加）**：
+  1. **登出 / 强制下线**：需要 Redis 黑名单（key `greenhouse:auth:blacklist:<jti>`，TTL = 剩余有效期），登出时写入，过滤器里检查；
+  2. **refresh token**：现在 2 小时到期必须重新登录，要续期得加 refresh token（存 Redis）；
+  3. **密码错误次数限制**：当前无锁定，可加「连续 N 次失败锁定 15 分钟」（Redis 计数），防在线爆破。
+- **注意**：CORS 已由前端同源代理解决，Security 里只需放行 `OPTIONS`（已做），**不要**再引入 `@CrossOrigin`。
 
 #### ⑥ 定时任务（统计表）尚未实现
 

@@ -13,6 +13,19 @@
         WHERE id = #{id}
     </select>
 
+    <select id="selectByUsername" resultType="com.ssm.agriculturalsystem.entity.SysUser">
+        SELECT <include refid="Base_Column_List"/>
+        FROM sys_user
+        WHERE username = #{username}
+    </select>
+
+    <select id="countEnabledByRole" resultType="long">
+        SELECT COUNT(*)
+        FROM sys_user
+        WHERE role = #{role}
+          AND enabled = TRUE
+    </select>
+
     <select id="listAll" resultType="com.ssm.agriculturalsystem.entity.SysUser">
         SELECT <include refid="Base_Column_List"/>
         FROM sys_user

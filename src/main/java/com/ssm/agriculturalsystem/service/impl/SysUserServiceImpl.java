@@ -39,6 +39,11 @@ public class SysUserServiceImpl implements SysUserService {
     }
 
     @Override
+    public long countEnabledByRole(String role) {
+        return sysUserMapper.countEnabledByRole(role);
+    }
+
+    @Override
     public int updateNickname(Long id, String nickname) {
         return sysUserMapper.updateNickname(id, nickname);
     }

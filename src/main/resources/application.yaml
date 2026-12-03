@@ -33,6 +33,12 @@ mybatis:
 
 # 应用级缓存配置（Redis 只做缓存，非数据源；规范见 docs/PROJECT-STRUCTURE.md §2.9）
 app:
+  jwt:
+    # HS256 密钥，UTF-8 ≥32 字节。生产必须用环境变量 JWT_SECRET 覆盖，不要把真实密钥提交进仓库
+    secret: ${JWT_SECRET:dev-only-secret-please-change-32bytes-min}
+    # access token 有效期（分钟），当前只发短期 token，不做 refresh
+    expire-minutes: 120
+    issuer: agricultural-system
   cache:
     # 传感器列表缓存存活秒数；<= 0 表示不写缓存（只读不写，可用于临时关闭缓存排查问题）
     sensor-list-ttl-seconds: 60

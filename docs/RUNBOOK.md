@@ -66,35 +66,44 @@ docker compose up -d
 
 命令行等价：`./mvnw spring-boot:run`
 
-自检：
+自检（**所有业务接口都要 token**，先登录）：
 
 ```bash
-curl -s http://localhost:8080/api/sensor/list
+# 0. 登录拿 token（演示账号 admin/admin123）
+TOKEN=$(curl -s -X POST -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"admin123"}' \
+  http://localhost:8080/api/auth/login | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['token'])")
+AUTH="Authorization: Bearer $TOKEN"
+
+curl -s -H "$AUTH" http://localhost:8080/api/auth/me     # 当前登录用户
+curl -s http://localhost:8080/api/sensor/list            # 不带 token → 401 用户未登录
+curl -s -H "$AUTH" http://localhost:8080/api/sensor/list
 # 期望：{"code":200,"message":"操作成功","data":[{"id":1,...},...]}
 
-curl -s http://localhost:8080/api/sensor/house/1     # 该棚 2 条
-curl -s http://localhost:8080/api/sensor/house/999   # HTTP 200 但 code=404「没有找到传感器数据」
-curl -s http://localhost:8080/api/sensor/house/0     # 400 houseId 必须为正整数
-curl -s http://localhost:8080/api/sensor/house/abc   # 400 参数类型错误：houseId
+curl -s -H "$AUTH" http://localhost:8080/api/sensor/house/1     # 该棚 2 条
+curl -s -H "$AUTH" http://localhost:8080/api/sensor/house/999   # HTTP 200 但 code=404「没有找到传感器数据」
+curl -s -H "$AUTH" http://localhost:8080/api/sensor/house/0     # 400 houseId 必须为正整数
+curl -s -H "$AUTH" http://localhost:8080/api/sensor/house/abc   # 400 参数类型错误：houseId
 
-curl -s http://localhost:8080/api/user/list              # 3 个演示账号，无 password 字段
-curl -s http://localhost:8080/api/user/1                 # 单个用户
-curl -s http://localhost:8080/api/user/999                # HTTP 200 但 code=404 用户不存在
-curl -s -X PUT -H "Content-Type: application/json" \
+curl -s -H "$AUTH" http://localhost:8080/api/user/list              # 3 个演示账号，无 password 字段
+curl -s -H "$AUTH" http://localhost:8080/api/user/1                 # 单个用户
+curl -s -H "$AUTH" http://localhost:8080/api/user/999                # HTTP 200 但 code=404 用户不存在
+# 管理员改 user 的昵称（改自己也可以，但 USER 不能改别人）
+curl -s -X PUT -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"nickname":"新昵称"}' http://localhost:8080/api/user/3/nickname
 
 # 传感器上报 / 查询 / 删除
-curl -s -X POST -H "Content-Type: application/json" \
+curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"houseId":1,"temperature":25.5,"humidity":60,"time":"2026-11-10T10:00:00"}' \
   http://localhost:8080/api/sensor
-curl -s "http://localhost:8080/api/sensor/range?houseId=1&from=2026-11-10T00:00:00&to=2026-11-11T00:00:00&page=1&size=100"
-curl -s http://localhost:8080/api/sensor/latest/1
-curl -s "http://localhost:8080/api/sensor/curve?houseId=1&from=2026-11-10T00:00:00&to=2026-11-11T00:00:00&granularity=HOUR"
-curl -s "http://localhost:8080/api/sensor/extremes?houseId=1&from=2026-11-10T00:00:00&to=2026-11-11T00:00:00"
-curl -s -X POST -H "Content-Type: application/json" \
+curl -s -H "$AUTH" "http://localhost:8080/api/sensor/range?houseId=1&from=2026-11-10T00:00:00&to=2026-11-11T00:00:00&page=1&size=100"
+curl -s -H "$AUTH" http://localhost:8080/api/sensor/latest/1
+curl -s -H "$AUTH" "http://localhost:8080/api/sensor/curve?houseId=1&from=2026-11-10T00:00:00&to=2026-11-11T00:00:00&granularity=HOUR"
+curl -s -H "$AUTH" "http://localhost:8080/api/sensor/extremes?houseId=1&from=2026-11-10T00:00:00&to=2026-11-11T00:00:00"
+curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
   -d '[{"houseId":1,"temperature":25.5,"humidity":60,"time":"2026-11-10T10:00:00"},{"houseId":2,"temperature":23.1,"humidity":55,"time":"2026-11-10T10:00:00"}]' \
   http://localhost:8080/api/sensor/batch
-curl -s -X DELETE http://localhost:8080/api/sensor/4
+curl -s -X DELETE -H "$AUTH" http://localhost:8080/api/sensor/4
 ```
 
 > ⚠️ 路径**必须带 `/api`**。`/sensor/list` 是旧路径，现在会因为没有映射而落到兜底异常，返回 500「服务器内部错误」——看到这个先检查路径，别去查 SQL。
@@ -127,8 +136,9 @@ npm run dev        # http://localhost:5173
 
 ```bash
 docker compose up -d          # 必须先起基础设施
-./mvnw test                   # 全部 35 个：Connection(2) + SensorApi(14) + UserService(9) + UserController(10)
+./mvnw test                   # 全部 52 个：Connection(2) + Auth(13) + SensorApi(14) + UserService(9) + UserController(14)
 ./mvnw test -Dtest=ConnectionTest#testMySQLConnection   # 单方法
+./mvnw test -Dtest=AuthApiTest                          # 只跑登录与鉴权
 ./mvnw test -Dtest=SensorApiTest                        # 只跑传感器接口（上报/查询/缓存）
 ./mvnw test -Dtest=SysUserServiceTest                   # 只跑用户服务
 ./mvnw test -Dtest=SysUserControllerTest                # 只跑用户接口（MockMvc）
@@ -211,6 +221,10 @@ docker run -d -p 8081:80 --add-host=host.docker.internal:host-gateway greenhouse
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 接口 500「服务器内部错误」，路径是 `/sensor/list` | 少了 `/api` 前缀，没有对应映射，被兜底异常吞成 500 | 改成 `http://localhost:8080/api/sensor/list` |
+| 所有接口都返回 401「用户未登录」 | 没带 token，或带 token 但请求头写错 | 请求头必须是 `Authorization: Bearer <token>`（Bearer 后一个空格）；token 从 `/api/auth/login` 取 |
+| 带 token 仍 401「token 无效或已过期」 | token 过期（默认 120 分钟）、被截断、或换了 `JWT_SECRET` 导致旧签名失效 | 重新登录；确认服务端密钥没变 |
+| 接口返回 403「没有权限」 | 角色不够（如 USER 调 `/api/user/list` 或上报数据） | 用 `admin`/`operator` 账号；规则见 STRUCTURE §2.11.2 |
+| 登录返回 401「用户名或密码错误」 | 密码错、账号不存在、或账号被停用（三者提示一致，防枚举） | 用 `admin/admin123`；被停用就先用管理员启用 |
 | 页面弹「请求失败，请检查后端服务是否启动」 | 后端没起 / 端口不是 8080 | 起后端；确认 `Tomcat started on port 8080` |
 | 浏览器控制台 `blocked by CORS policy` | 绕过代理直连了 `http://localhost:8080/...`（后端**不再配置 CORS**） | 前端请求写相对路径 `/api/...`，走 Vite 代理；或给后端加回 CORS 配置 |
 | 前端 404，Network 里看请求打到 5173 的 `/api/...` | Vite 代理没生效 | 改完 `vite.config.ts` 要重启 dev server；确认 `server.proxy` 在 `defineConfig` 内 |
